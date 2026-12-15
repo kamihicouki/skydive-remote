@@ -8,6 +8,9 @@ struct HostCLIOptions {
     var initialPreset: StreamPreset = .lan
     var token: String? = nil
     var listDevicesOnly: Bool = false
+    var detectAnnotations: Bool = true
+    var strictOpenAIOverlays: Bool = false
+    var debugAnnotations: Bool = false
 
     static func parse() -> HostCLIOptions {
         var opts = HostCLIOptions()
@@ -40,6 +43,12 @@ struct HostCLIOptions {
                     opts.token = args[i + 1]
                     i += 1
                 }
+            case "--no-annotation-detect":
+                opts.detectAnnotations = false
+            case "--strict-openai-overlays":
+                opts.strictOpenAIOverlays = true
+            case "--debug-annotations":
+                opts.debugAnnotations = true
             case "--list-devices":
                 opts.listDevicesOnly = true
             case "--help", "-h":
@@ -61,12 +70,15 @@ struct HostCLIOptions {
           swift run skydive-mac-host [オプション]
 
         オプション:
-          --port, -p <PORT>       待受WebSocketポート (既定: 8787)
-          --device, -d <NAME>     PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
-          --display <INDEX>       キャプチャ対象ディスプレイ番号 (既定: 0)
-          --preset <lan|mobile>   初期配信プリセット (既定: lan)
-          --token <SECRET>        任意の接続トークン
-          --list-devices          利用可能なオーディオ出力デバイス一覧を表示して終了
+          --port, -p <PORT>          待受WebSocketポート (既定: 8787)
+          --device, -d <NAME>        PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
+          --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 0)
+          --preset <lan|mobile>      初期配信プリセット (既定: lan)
+          --token <SECRET>           任意の接続トークン
+          --no-annotation-detect     オーバーレイ注釈検出を無効化
+          --strict-openai-overlays   OpenAI/ChatGPT/Skydive系プロセスのオーバーレイのみ監視
+          --debug-annotations        オーバーレイ注釈検出の診断ログを表示
+          --list-devices             利用可能なオーディオ出力デバイス一覧を表示して終了
         """)
     }
 }
@@ -129,7 +141,16 @@ do {
 }
 
 let capturer = ScreenAndAudioCapturer()
-let server = WebSocketRelayServer(authToken: options.token)
+let server = WebSocketRelayServer(
+    authToken: options.token,
+    annotationDetectionEnabled: options.detectAnnotations
+)
+let annotationDetector: OverlayAnnotationDetector? = options.detectAnnotations
+    ? OverlayAnnotationDetector(
+        strictOpenAIOnly: options.strictOpenAIOverlays,
+        debugLogging: options.debugAnnotations
+    )
+    : nil
 
 capturer.onVideoFrame = { [weak server] jpeg, cx, cy in
     server?.broadcastVideoFrame(jpegData: jpeg, cursorX: cx, cursorY: cy)
@@ -137,6 +158,10 @@ capturer.onVideoFrame = { [weak server] jpeg, cx, cy in
 
 capturer.onAudioChunk = { [weak server] pcm in
     server?.broadcastSystemAudio(pcmData: pcm)
+}
+
+annotationDetector?.onAnnotationPayload = { [weak server] payload, target in
+    server?.broadcastAnnotation(payload: payload, isActive: target.active)
 }
 
 server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
@@ -147,7 +172,8 @@ server.onPttReleased = { [weak blackHoleOutput] in
     blackHoleOutput?.flushSilence()
 }
 
-server.onShortcutRequested = { action in
+server.onShortcutRequested = { [weak annotationDetector] action in
+    annotationDetector?.notifyShortcut(action)
     ShortcutInjector.perform(action)
 }
 
@@ -170,10 +196,14 @@ if !ips.isEmpty {
     }
 }
 print("[Tip] macOS の「システム設定 → サウンド → 入力」を '\(blackHoleOutput.targetDeviceName)' に設定した状態で ChatGPT Skydive を起動してください。")
+if options.detectAnnotations {
+    print("[Annotation] オーバーレイ注釈検出: 有効 (\(options.strictOpenAIOverlays ? "OpenAI系限定" : "OpenAI系優先 + 非システムオーバーレイ"))")
+}
 
 Task {
     do {
-        try await capturer.start(displayIndex: options.displayIndex, preset: options.initialPreset)
+        let display = try await capturer.start(displayIndex: options.displayIndex, preset: options.initialPreset)
+        annotationDetector?.start(display: display)
     } catch {
         fputs("[エラー] ScreenCaptureKit 開始失敗: \(error.localizedDescription)\n", stderr)
         exit(1)
@@ -187,6 +217,7 @@ sigSource.setEventHandler {
     server.stop()
     blackHoleOutput.stop()
     Task {
+        await annotationDetector?.stop()
         await capturer.stop()
         exit(0)
     }

@@ -28,7 +28,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onAudioChunk: ((_ pcm24kMonoInt16LE: Data) -> Void)?
 
     private var stream: SCStream?
-    private var activeDisplay: SCDisplay?
+    private(set) var activeDisplay: SCDisplay?
     private var currentPreset: StreamPreset = .lan
 
     private let videoQueue = DispatchQueue(label: "jp.solutus.skydive.video", qos: .userInteractive)
@@ -39,7 +39,8 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let frameLock = NSLock()
     private var isEncodingFrame = false
 
-    func start(displayIndex: Int = 0, preset: StreamPreset = .lan) async throws {
+    @discardableResult
+    func start(displayIndex: Int = 0, preset: StreamPreset = .lan) async throws -> SCDisplay {
         self.currentPreset = preset
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else {
@@ -62,6 +63,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         self.stream = scStream
 
         print("[Capture] ディスプレイ #\(safeIndex) (\(display.width)x\(display.height)) → 配信解像度 \(config.width)x\(config.height) @ \(preset.fps)fps (\(preset.name))")
+        return display
     }
 
     func updatePreset(_ preset: StreamPreset) {

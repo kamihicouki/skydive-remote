@@ -10,6 +10,8 @@ import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.SkydiveRelayClient
+import jp.solutus.skydiveremote.tracking.AnnotationState
+import jp.solutus.skydiveremote.tracking.FollowMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +32,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val statusMessage: StateFlow<String> = relayClient.statusMessage
     val remoteHostName: StateFlow<String> = relayClient.remoteHostName
     val displayFrame: StateFlow<DisplayFrame?> = relayClient.displayFrame
+    val annotationState: StateFlow<AnnotationState> = relayClient.annotationState
+    val hostSupportsAnnotations: StateFlow<Boolean> = relayClient.hostSupportsAnnotations
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
     val micLevel: StateFlow<Float> = audioEngine.micLevel
@@ -44,9 +48,9 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     private val _isPttHeld = MutableStateFlow(false)
     val isPttHeld: StateFlow<Boolean> = _isPttHeld.asStateFlow()
 
-    // Default to cursor-follow height-fit mode so top-to-bottom Mac screen is visible while tracking cursor
-    private val _cursorFollowZoom = MutableStateFlow(true)
-    val cursorFollowZoom: StateFlow<Boolean> = _cursorFollowZoom.asStateFlow()
+    // Default to annotation-priority + cursor-follow mode derived from height-fit cursor tracking
+    private val _followMode = MutableStateFlow(FollowMode.fromPref(prefs.getString("follow_mode", null)))
+    val followMode: StateFlow<FollowMode> = _followMode.asStateFlow()
 
     private val _isMobilePreset = MutableStateFlow(false)
     val isMobilePreset: StateFlow<Boolean> = _isMobilePreset.asStateFlow()
@@ -135,11 +139,22 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
         audioEngine.setPttPressed(false)
     }
 
-    fun toggleCursorFollowZoom() {
-        val next = !_cursorFollowZoom.value
-        _cursorFollowZoom.value = next
-        showActionFeedback(if (next) "カーソル追従（縦フィット）" else "全体表示（下端合わせ）")
+    fun cycleFollowMode() {
+        val next = _followMode.value.next()
+        _followMode.value = next
+        prefs.edit().putString("follow_mode", next.prefKey).apply()
+        val hostNote = if (next.usesAnnotation &&
+            connectionStatus.value == ConnectionStatus.CONNECTED &&
+            !hostSupportsAnnotations.value
+        ) {
+            " ※Macホストの更新が必要"
+        } else {
+            ""
+        }
+        showActionFeedback(next.toastDescription + hostNote)
     }
+
+    fun toggleCursorFollowZoom() = cycleFollowMode()
 
     fun toggleStreamPreset() {
         val nextMobile = !_isMobilePreset.value

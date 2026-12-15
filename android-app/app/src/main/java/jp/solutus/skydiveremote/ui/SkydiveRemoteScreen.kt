@@ -62,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -70,7 +71,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -86,12 +89,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.tracking.AnnotationState
+import jp.solutus.skydiveremote.tracking.FocusTarget
+import jp.solutus.skydiveremote.tracking.FollowMode
+import jp.solutus.skydiveremote.tracking.ViewportTransformCalculator
+import kotlinx.coroutines.delay
 
 private val BgDark = Color(0xFF0B0E14)
 private val PanelDark = Color(0xFF141923)
 private val CardDark = Color(0xFF1C2331)
 private val AccentBlue = Color(0xFF3B82F6)
 private val ActiveGreen = Color(0xFF10B981)
+private val AnnotationAmber = Color(0xFFF59E0B)
 private val DangerRed = Color(0xFFEF4444)
 private val TextPrimary = Color(0xFFF3F4F6)
 private val TextMuted = Color(0xFF9CA3AF)
@@ -106,19 +115,31 @@ fun SkydiveRemoteScreen(
     val statusMessage by viewModel.statusMessage.collectAsState()
     val remoteHostName by viewModel.remoteHostName.collectAsState()
     val displayFrame by viewModel.displayFrame.collectAsState()
+    val annotationState by viewModel.annotationState.collectAsState()
     val fps by viewModel.fps.collectAsState()
     val rttMs by viewModel.rttMs.collectAsState()
     val micLevel by viewModel.micLevel.collectAsState()
     val discoveredHosts by viewModel.discoveredHosts.collectAsState()
     val endpointText by viewModel.endpointText.collectAsState()
     val isPttHeld by viewModel.isPttHeld.collectAsState()
-    val cursorFollowZoom by viewModel.cursorFollowZoom.collectAsState()
+    val followMode by viewModel.followMode.collectAsState()
     val isMobilePreset by viewModel.isMobilePreset.collectAsState()
     val isSpeakerMuted by viewModel.isSpeakerMuted.collectAsState()
     val actionToast by viewModel.actionToast.collectAsState()
 
     val view = LocalView.current
     var showConnectionSheet by remember { mutableStateOf(true) }
+    var clockNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(displayFrame?.timestampMs, annotationState.updatedAtMs, annotationState.active) {
+        clockNowMs = System.currentTimeMillis()
+        if (annotationState.active) {
+            delay(AnnotationState.DEFAULT_STALE_TIMEOUT_MS + 100L)
+            clockNowMs = System.currentTimeMillis()
+        }
+    }
+
+    val isFollowingAnnotation = followMode.usesAnnotation && annotationState.isFreshActive(clockNowMs)
 
     LaunchedEffect(status) {
         if (status == ConnectionStatus.CONNECTED) {
@@ -250,13 +271,19 @@ fun SkydiveRemoteScreen(
                 .background(Color(0xFF05070A))
                 .border(
                     width = 1.dp,
-                    color = if (isPttHeld) ActiveGreen else Color(0xFF263042),
+                    color = when {
+                        isPttHeld -> ActiveGreen
+                        isFollowingAnnotation -> AnnotationAmber.copy(alpha = 0.75f)
+                        else -> Color(0xFF263042)
+                    },
                     shape = RoundedCornerShape(14.dp)
                 )
         ) {
             MacDisplayViewport(
                 frame = displayFrame,
-                cursorFollowZoom = cursorFollowZoom,
+                followMode = followMode,
+                annotationState = annotationState,
+                nowMs = clockNowMs,
                 isConnected = status == ConnectionStatus.CONNECTED
             )
 
@@ -308,19 +335,20 @@ fun SkydiveRemoteScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Quick Control Bar (Cursor Follow, Toggle Skydive, Emergency Stop)
+            // 1. Quick Control Bar (Annotation/Cursor Follow, Toggle Skydive, Emergency Stop)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 QuickActionButton(
-                    label = if (cursorFollowZoom) "カーソル追従" else "全体表示",
+                    label = if (isFollowingAnnotation) "注釈追従中" else followMode.buttonLabel,
                     icon = Icons.Default.CenterFocusStrong,
-                    active = cursorFollowZoom,
+                    active = followMode.isEnabled,
+                    highlighted = isFollowingAnnotation,
                     enabled = true,
                     onClick = {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        viewModel.toggleCursorFollowZoom()
+                        viewModel.cycleFollowMode()
                     },
                     modifier = Modifier.weight(1.15f)
                 )
@@ -393,7 +421,9 @@ fun SkydiveRemoteScreen(
 @Composable
 private fun MacDisplayViewport(
     frame: DisplayFrame?,
-    cursorFollowZoom: Boolean,
+    followMode: FollowMode,
+    annotationState: AnnotationState,
+    nowMs: Long,
     isConnected: Boolean
 ) {
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -405,58 +435,41 @@ private fun MacDisplayViewport(
     val bmpW = (frame?.bitmap?.width ?: 1280).toFloat().coerceAtLeast(1f)
     val bmpH = (frame?.bitmap?.height ?: 800).toFloat().coerceAtLeast(1f)
 
-    // Exact rendered dimensions of ContentScale.Fit inside this Box
-    val fitScale = minOf(containerW / bmpW, containerH / bmpH)
-    val drawnW = bmpW * fitScale
-    val drawnH = bmpH * fitScale
-
-    // Height-fit zoom scale: fills viewport top-to-bottom cleanly (top & bottom edges flush)
-    // while panning horizontally to keep the Mac cursor centered.
-    val heightFitScale = (containerH / drawnH).coerceIn(1f, 3.0f)
-
     val cursorX = frame?.cursorX ?: 0.5f
     val cursorY = frame?.cursorY ?: 0.5f
 
-    val targetScale = if (cursorFollowZoom) heightFitScale else manualScale
-    val scaledW = drawnW * targetScale
-    val scaledH = drawnH * targetScale
-    val maxPanX = ((scaledW - containerW) / 2f).coerceAtLeast(0f)
-    val maxPanY = ((scaledH - containerH) / 2f).coerceAtLeast(0f)
+    val camera = ViewportTransformCalculator.compute(
+        containerWidth = containerW,
+        containerHeight = containerH,
+        bitmapWidth = bmpW,
+        bitmapHeight = bmpH,
+        followMode = followMode,
+        cursorX = cursorX,
+        cursorY = cursorY,
+        annotation = annotationState,
+        nowMs = nowMs,
+        manualScale = manualScale,
+        manualOffsetX = manualOffset.x,
+        manualOffsetY = manualOffset.y
+    )
 
-    // Align Mac display bottom edge to Android viewport bottom edge whenever scaledH <= containerH;
-    // when taller than viewport, clamp cleanly between top edge (+maxPanY) and bottom edge (-maxPanY).
-    val targetOffsetX = if (cursorFollowZoom) {
-        ((0.5f - cursorX) * scaledW).coerceIn(-maxPanX, maxPanX)
-    } else {
-        manualOffset.x.coerceIn(-maxPanX, maxPanX)
-    }
-
-    val targetOffsetY = if (cursorFollowZoom) {
-        if (scaledH <= containerH) {
-            (containerH - scaledH) / 2f
-        } else {
-            ((0.5f - cursorY) * scaledH).coerceIn(-maxPanY, maxPanY)
-        }
-    } else {
-        if (scaledH <= containerH) {
-            (containerH - scaledH) / 2f
-        } else {
-            manualOffset.y.coerceIn(-maxPanY, maxPanY)
-        }
-    }
+    val drawnW = camera.drawnWidth
+    val drawnH = camera.drawnHeight
+    val heightFitScale = camera.heightFitScale
+    val manualEnabled = camera.manualGestureEnabled
 
     val animatedScale by animateFloatAsState(
-        targetValue = targetScale,
+        targetValue = camera.targetScale,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "zoom_scale"
     )
     val animatedOffsetX by animateFloatAsState(
-        targetValue = targetOffsetX,
+        targetValue = camera.targetOffsetX,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "offset_x"
     )
     val animatedOffsetY by animateFloatAsState(
-        targetValue = targetOffsetY,
+        targetValue = camera.targetOffsetY,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "offset_y"
     )
@@ -467,18 +480,18 @@ private fun MacDisplayViewport(
             .fillMaxSize()
             .clipToBounds()
             .onSizeChanged { containerSize = it }
-            .pointerInput(cursorFollowZoom, drawnW, drawnH, containerSize) {
+            .pointerInput(manualEnabled, drawnW, drawnH, containerSize) {
                 detectTapGestures(
                     onDoubleTap = {
-                        if (!cursorFollowZoom) {
+                        if (manualEnabled) {
                             manualScale = if (manualScale > 1.1f) 1f else heightFitScale.coerceAtLeast(1.8f)
                             manualOffset = Offset.Zero
                         }
                     }
                 )
             }
-            .pointerInput(cursorFollowZoom, drawnW, drawnH, containerSize) {
-                if (!cursorFollowZoom) {
+            .pointerInput(manualEnabled, drawnW, drawnH, containerSize) {
+                if (manualEnabled) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val newScale = (manualScale * zoom).coerceIn(1f, 4f)
                         manualScale = newScale
@@ -517,7 +530,7 @@ private fun MacDisplayViewport(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (cursorFollowZoom) {
+                if (camera.focusTarget != FocusTarget.NONE) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val cFit = minOf(size.width / bmpW, size.height / bmpH)
                         val cDrawnW = bmpW * cFit
@@ -525,14 +538,36 @@ private fun MacDisplayViewport(
                         val left = (size.width - cDrawnW) / 2f
                         val top = (size.height - cDrawnH) / 2f
 
-                        val px = left + cursorX * cDrawnW
-                        val py = top + cursorY * cDrawnH
-                        drawCircle(
-                            color = Color(0x993B82F6),
-                            radius = 10.dp.toPx(),
-                            center = Offset(px, py),
-                            style = Stroke(width = 1.8.dp.toPx())
-                        )
+                        when (camera.focusTarget) {
+                            FocusTarget.ANNOTATION -> {
+                                val padPx = 8.dp.toPx()
+                                val minBoxPx = 28.dp.toPx()
+                                val boxW = maxOf(annotationState.width * cDrawnW + padPx * 2f, minBoxPx)
+                                val boxH = maxOf(annotationState.height * cDrawnH + padPx * 2f, minBoxPx)
+                                val cx = left + annotationState.centerX * cDrawnW
+                                val cy = top + annotationState.centerY * cDrawnH
+                                drawRoundRect(
+                                    color = Color(0xCCF59E0B),
+                                    topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
+                                    size = Size(boxW, boxH),
+                                    cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+                                    style = Stroke(width = 1.8.dp.toPx())
+                                )
+                            }
+
+                            FocusTarget.CURSOR -> {
+                                val px = left + cursorX * cDrawnW
+                                val py = top + cursorY * cDrawnH
+                                drawCircle(
+                                    color = Color(0x993B82F6),
+                                    radius = 10.dp.toPx(),
+                                    center = Offset(px, py),
+                                    style = Stroke(width = 1.8.dp.toPx())
+                                )
+                            }
+
+                            FocusTarget.NONE -> Unit
+                        }
                     }
                 }
             }
@@ -648,14 +683,26 @@ private fun QuickActionButton(
     active: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false
 ) {
+    val containerColor = when {
+        highlighted -> Color(0xFF451A03)
+        active -> Color(0xFF1E3A8A)
+        else -> CardDark
+    }
+    val contentColor = when {
+        highlighted -> Color(0xFFFCD34D)
+        active -> Color(0xFF93C5FD)
+        else -> TextPrimary
+    }
+
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
         colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = if (active) Color(0xFF1E3A8A) else CardDark,
-            contentColor = if (active) Color(0xFF93C5FD) else TextPrimary,
+            containerColor = containerColor,
+            contentColor = contentColor,
             disabledContainerColor = Color(0xFF151A24),
             disabledContentColor = TextMuted
         ),
