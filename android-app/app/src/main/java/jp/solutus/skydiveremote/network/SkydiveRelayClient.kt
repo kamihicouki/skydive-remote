@@ -1,5 +1,6 @@
 package jp.solutus.skydiveremote.network
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -31,6 +32,7 @@ import javax.net.SocketFactory
 
 data class DisplayFrame(
     val bitmap: ImageBitmap,
+    val androidBitmap: Bitmap,
     val cursorX: Float, // Normalized 0f..1f
     val cursorY: Float, // Normalized 0f..1f
     val timestampMs: Long
@@ -117,7 +119,7 @@ class SkydiveRelayClient(
     init {
         clientScope.launch {
             val bitmapOptions = BitmapFactory.Options().apply {
-                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.RGB_565
             }
             for (packet in videoDecodeChannel) {
                 val bmp = BitmapFactory.decodeByteArray(
@@ -130,6 +132,7 @@ class SkydiveRelayClient(
                 val now = System.currentTimeMillis()
                 _displayFrame.value = DisplayFrame(
                     bitmap = bmp.asImageBitmap(),
+                    androidBitmap = bmp,
                     cursorX = packet.cursorX,
                     cursorY = packet.cursorY,
                     timestampMs = now

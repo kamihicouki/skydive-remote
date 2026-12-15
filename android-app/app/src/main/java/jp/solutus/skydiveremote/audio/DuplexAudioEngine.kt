@@ -31,10 +31,10 @@ import kotlin.math.sqrt
 /**
  * Full-duplex 24 kHz 16-bit mono audio engine:
  * - Plays incoming Mac system audio (Skydive voice responses) with low-latency AudioTrack,
- *   applying automatic ducking while Push-to-Talk is held down.
- * - Keeps AudioRecord warm in VOICE_COMMUNICATION mode (hardware AcousticEchoCanceler + NoiseSuppressor)
- *   while foregrounded, automatically recovering if Android suspends or invalidates the mic handle
- *   after backgrounding. Transmits frames ONLY while PTT is pressed.
+ *   applying automatic ducking while Push-to-Talk or Car Microphone is active.
+ * - In phone mode, uses VOICE_COMMUNICATION routing (hardware AEC + NS).
+ * - In Android Auto / AARE car mode, uses USAGE_MEDIA playback so AARE's Shizuku audio capture
+ *   forwards Mac voice output cleanly to car speakers without triggering Bluetooth HFP call mode.
  */
 class DuplexAudioEngine(context: Context) {
     companion object {
@@ -47,6 +47,7 @@ class DuplexAudioEngine(context: Context) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val micLock = Any()
+    private val trackLock = Any()
     private var audioTrack: AudioTrack? = null
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -55,6 +56,9 @@ class DuplexAudioEngine(context: Context) {
 
     private val isRunning = AtomicBoolean(false)
     private val isPttActive = AtomicBoolean(false)
+    private val isExternalMicActive = AtomicBoolean(false)
+    private val isCarOutputMode = AtomicBoolean(false)
+
     @Volatile
     private var micPermissionGranted: Boolean = false
     @Volatile
@@ -67,48 +71,88 @@ class DuplexAudioEngine(context: Context) {
     var onPttReleasedPacket: (() -> Unit)? = null
 
     @SuppressLint("MissingPermission")
-    fun start(hasMicPermission: Boolean) {
+    fun start(hasMicPermission: Boolean, startLocalMic: Boolean = !isCarOutputMode.get()) {
         micPermissionGranted = hasMicPermission
         if (!isRunning.getAndSet(true)) {
-            configureVoiceCommunicationRouting()
+            if (!isCarOutputMode.get()) {
+                configureVoiceCommunicationRouting()
+            }
             startPlaybackTrack()
         }
-        if (hasMicPermission) {
+        if (hasMicPermission && startLocalMic) {
             ensureMicCaptureRunning()
+        }
+    }
+
+    /**
+     * Switches audio playback attributes between phone mode (VOICE_COMMUNICATION) and
+     * car projection mode (USAGE_MEDIA for AARE Shizuku car speaker capture).
+     */
+    fun setCarOutputMode(enabled: Boolean) {
+        val prev = isCarOutputMode.getAndSet(enabled)
+        if (prev == enabled) return
+        if (!isRunning.get()) return
+
+        if (enabled) {
+            stopMicCapture()
+            restoreNormalAudioRouting()
+        } else {
+            configureVoiceCommunicationRouting()
+            if (micPermissionGranted) {
+                ensureMicCaptureRunning()
+            }
+        }
+        restartPlaybackTrack()
+    }
+
+    /**
+     * Called by CarAudioUploader while transmitting from the vehicle's CarAudioRecord
+     * so incoming Mac audio ducks cleanly and UI level meter reflects car mic input.
+     */
+    fun setExternalMicActive(active: Boolean) {
+        isExternalMicActive.set(active)
+        if (!active && !isPttActive.get()) {
+            _micLevel.value = 0f
+        }
+        updateTrackVolume()
+    }
+
+    fun updateExternalMicLevel(level: Float) {
+        if (isExternalMicActive.get()) {
+            _micLevel.value = level.coerceIn(0f, 1f)
         }
     }
 
     fun onForegrounded() {
         if (!isRunning.get()) return
-        configureVoiceCommunicationRouting()
-        if (audioTrack == null) {
-            startPlaybackTrack()
+        if (!isCarOutputMode.get()) {
+            configureVoiceCommunicationRouting()
         }
-        if (micPermissionGranted) {
+        synchronized(trackLock) {
+            if (audioTrack == null) {
+                startPlaybackTrackLocked()
+            }
+        }
+        if (micPermissionGranted && !isCarOutputMode.get()) {
             ensureMicCaptureRunning()
         }
     }
 
     fun onBackgrounded() {
         setPttPressed(false)
-        stopMicCapture()
+        if (!isCarOutputMode.get()) {
+            stopMicCapture()
+        }
     }
 
     fun stop() {
         if (!isRunning.getAndSet(false)) return
         isPttActive.set(false)
+        isExternalMicActive.set(false)
         _micLevel.value = 0f
 
         stopMicCapture()
-
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.release()
-        } catch (_: Exception) {
-        }
-        audioTrack = null
-
+        stopPlaybackTrack()
         restoreNormalAudioRouting()
     }
 
@@ -147,7 +191,7 @@ class DuplexAudioEngine(context: Context) {
         val track = audioTrack ?: return
         val targetGain = when {
             isSpeakerMuted -> 0.0f
-            isPttActive.get() -> 0.22f // Duck Mac output while user talks into PTT
+            isPttActive.get() || isExternalMicActive.get() -> 0.22f
             else -> 1.0f
         }
         try {
@@ -157,16 +201,51 @@ class DuplexAudioEngine(context: Context) {
     }
 
     private fun startPlaybackTrack() {
+        synchronized(trackLock) {
+            startPlaybackTrackLocked()
+        }
+    }
+
+    private fun restartPlaybackTrack() {
+        synchronized(trackLock) {
+            stopPlaybackTrackLocked()
+            startPlaybackTrackLocked()
+        }
+    }
+
+    private fun stopPlaybackTrack() {
+        synchronized(trackLock) {
+            stopPlaybackTrackLocked()
+        }
+    }
+
+    private fun stopPlaybackTrackLocked() {
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.release()
+        } catch (_: Exception) {
+        }
+        audioTrack = null
+    }
+
+    private fun startPlaybackTrackLocked() {
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_BYTES_20MS * 4)
 
+        val usage = if (isCarOutputMode.get()) {
+            AudioAttributes.USAGE_MEDIA
+        } else {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        }
+
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -212,9 +291,15 @@ class DuplexAudioEngine(context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_BYTES_20MS * 4)
 
+        val audioSource = if (isCarOutputMode.get()) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        }
+
         val record = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -230,7 +315,7 @@ class DuplexAudioEngine(context: Context) {
         }
 
         val sessionId = record.audioSessionId
-        if (AcousticEchoCanceler.isAvailable()) {
+        if (!isCarOutputMode.get() && AcousticEchoCanceler.isAvailable()) {
             echoCanceler = try {
                 AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
             } catch (_: Exception) {
@@ -268,7 +353,6 @@ class DuplexAudioEngine(context: Context) {
                 if (readBytes < 0) {
                     consecutiveErrors++
                     if (consecutiveErrors >= 3) {
-                        // AudioRecord was invalidated by OS (e.g. backgrounding); recreate cleanly
                         delay(150L)
                         synchronized(micLock) {
                             if (audioRecord === record && isRunning.get() && micPermissionGranted) {
@@ -288,13 +372,11 @@ class DuplexAudioEngine(context: Context) {
                 }
 
                 if (isPttActive.get()) {
-                    // Build wire packet: [0x03][pcm_s16le...]
                     val packet = ByteArray(1 + readBytes)
                     packet[0] = 0x03
                     System.arraycopy(pcmBuf, 0, packet, 1, readBytes)
                     onPttAudioFrame?.invoke(packet)
 
-                    // Update RMS UI level meter
                     val samples = readBytes / 2
                     ByteBuffer.wrap(pcmBuf, 0, readBytes)
                         .order(ByteOrder.LITTLE_ENDIAN)
