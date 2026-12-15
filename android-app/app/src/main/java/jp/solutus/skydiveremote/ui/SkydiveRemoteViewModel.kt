@@ -3,15 +3,19 @@ package jp.solutus.skydiveremote.ui
 import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import jp.solutus.skydiveremote.audio.DuplexAudioEngine
 import jp.solutus.skydiveremote.network.BonjourDiscovery
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.SkydiveRelayClient
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("skydive_remote_prefs", Context.MODE_PRIVATE)
@@ -40,7 +44,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     private val _isPttHeld = MutableStateFlow(false)
     val isPttHeld: StateFlow<Boolean> = _isPttHeld.asStateFlow()
 
-    private val _cursorFollowZoom = MutableStateFlow(false)
+    // Default to cursor-follow height-fit mode so top-to-bottom Mac screen is visible while tracking cursor
+    private val _cursorFollowZoom = MutableStateFlow(true)
     val cursorFollowZoom: StateFlow<Boolean> = _cursorFollowZoom.asStateFlow()
 
     private val _isMobilePreset = MutableStateFlow(false)
@@ -49,10 +54,12 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     private val _isSpeakerMuted = MutableStateFlow(false)
     val isSpeakerMuted: StateFlow<Boolean> = _isSpeakerMuted.asStateFlow()
 
-    private val _autoToggleVoiceOnPtt = MutableStateFlow(prefs.getBoolean("auto_cmd_d", false))
-    val autoToggleVoiceOnPtt: StateFlow<Boolean> = _autoToggleVoiceOnPtt.asStateFlow()
+    private val _actionToast = MutableStateFlow<String?>(null)
+    val actionToast: StateFlow<String?> = _actionToast.asStateFlow()
 
     private var hasMicPermission: Boolean = false
+    private var wantsConnected: Boolean = false
+    private var toastJob: Job? = null
 
     init {
         audioEngine.onPttAudioFrame = { packet ->
@@ -66,10 +73,25 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
 
     fun onMicPermissionResult(granted: Boolean) {
         hasMicPermission = granted
-        if (connectionStatus.value == ConnectionStatus.CONNECTED) {
-            audioEngine.stop()
+        if (connectionStatus.value == ConnectionStatus.CONNECTED || wantsConnected) {
             audioEngine.start(hasMicPermission = granted)
         }
+    }
+
+    fun onAppForegrounded() {
+        if (wantsConnected) {
+            val status = connectionStatus.value
+            if (status == ConnectionStatus.DISCONNECTED || status == ConnectionStatus.ERROR) {
+                connect()
+            } else {
+                audioEngine.onForegrounded()
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        onPttReleased()
+        audioEngine.onBackgrounded()
     }
 
     fun updateEndpoint(value: String) {
@@ -83,6 +105,7 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun connect(endpointOverride: String? = null) {
         val target = (endpointOverride ?: _endpointText.value).trim()
         _endpointText.value = target
+        wantsConnected = true
         prefs.edit()
             .putString("endpoint", target)
             .putString("token", _tokenText.value.trim())
@@ -93,6 +116,7 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun disconnect() {
+        wantsConnected = false
         onPttReleased()
         relayClient.disconnect()
         audioEngine.stop()
@@ -102,9 +126,6 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
         if (connectionStatus.value != ConnectionStatus.CONNECTED) return
         if (_isPttHeld.value) return
         _isPttHeld.value = true
-        if (_autoToggleVoiceOnPtt.value) {
-            relayClient.sendShortcut("toggle_voice")
-        }
         audioEngine.setPttPressed(true)
     }
 
@@ -112,35 +133,54 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
         if (!_isPttHeld.value) return
         _isPttHeld.value = false
         audioEngine.setPttPressed(false)
-        if (_autoToggleVoiceOnPtt.value) {
-            relayClient.sendShortcut("toggle_voice")
-        }
     }
 
     fun toggleCursorFollowZoom() {
-        _cursorFollowZoom.value = !_cursorFollowZoom.value
+        val next = !_cursorFollowZoom.value
+        _cursorFollowZoom.value = next
+        showActionFeedback(if (next) "カーソル追従（縦フィット）" else "全体表示（下端合わせ）")
     }
 
     fun toggleStreamPreset() {
         val nextMobile = !_isMobilePreset.value
         _isMobilePreset.value = nextMobile
         relayClient.sendPreset(if (nextMobile) "mobile" else "lan")
+        showActionFeedback(if (nextMobile) "Mobile省帯域に切替" else "LAN高画質に切替")
     }
 
     fun toggleSpeakerMute() {
         val next = !_isSpeakerMuted.value
         _isSpeakerMuted.value = next
         audioEngine.setSpeakerMuted(next)
+        showActionFeedback(if (next) "Mac音声ミュート" else "Mac音声オン")
     }
 
-    fun setAutoToggleVoiceOnPtt(enabled: Boolean) {
-        _autoToggleVoiceOnPtt.value = enabled
-        prefs.edit().putBoolean("auto_cmd_d", enabled).apply()
+    fun triggerToggleSkydive() {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のため送信できません")
+            return
+        }
+        relayClient.sendShortcut("toggle_skydive")
+        showActionFeedback("⌃Space を送信しました")
     }
 
-    fun triggerToggleVoice() = relayClient.sendShortcut("toggle_voice")
-    fun triggerToggleSkydive() = relayClient.sendShortcut("toggle_skydive")
-    fun triggerEmergencyStop() = relayClient.sendShortcut("emergency_stop")
+    fun triggerEmergencyStop() {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のため送信できません")
+            return
+        }
+        relayClient.sendShortcut("emergency_stop")
+        showActionFeedback("緊急停止 (Esc×2) を送信しました")
+    }
+
+    private fun showActionFeedback(message: String) {
+        _actionToast.value = message
+        toastJob?.cancel()
+        toastJob = viewModelScope.launch {
+            delay(1800L)
+            _actionToast.value = null
+        }
+    }
 
     override fun onCleared() {
         super.onCleared()

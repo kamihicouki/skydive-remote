@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,9 +31,10 @@ import kotlin.math.sqrt
 /**
  * Full-duplex 24 kHz 16-bit mono audio engine:
  * - Plays incoming Mac system audio (Skydive voice responses) with low-latency AudioTrack,
- *   applying automatic -13 dB ducking while Push-to-Talk is held down.
+ *   applying automatic ducking while Push-to-Talk is held down.
  * - Keeps AudioRecord warm in VOICE_COMMUNICATION mode (hardware AcousticEchoCanceler + NoiseSuppressor)
- *   so Push-to-Talk triggers with zero cold-start latency, transmitting frames ONLY while PTT is pressed.
+ *   while foregrounded, automatically recovering if Android suspends or invalidates the mic handle
+ *   after backgrounding. Transmits frames ONLY while PTT is pressed.
  */
 class DuplexAudioEngine(context: Context) {
     companion object {
@@ -44,6 +46,7 @@ class DuplexAudioEngine(context: Context) {
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val micLock = Any()
     private var audioTrack: AudioTrack? = null
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -52,6 +55,9 @@ class DuplexAudioEngine(context: Context) {
 
     private val isRunning = AtomicBoolean(false)
     private val isPttActive = AtomicBoolean(false)
+    @Volatile
+    private var micPermissionGranted: Boolean = false
+    @Volatile
     private var isSpeakerMuted: Boolean = false
 
     private val _micLevel = MutableStateFlow(0f)
@@ -62,14 +68,30 @@ class DuplexAudioEngine(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start(hasMicPermission: Boolean) {
-        if (isRunning.getAndSet(true)) return
-
-        configureVoiceCommunicationRouting()
-        startPlaybackTrack()
-
-        if (hasMicPermission) {
-            startWarmMicCapture()
+        micPermissionGranted = hasMicPermission
+        if (!isRunning.getAndSet(true)) {
+            configureVoiceCommunicationRouting()
+            startPlaybackTrack()
         }
+        if (hasMicPermission) {
+            ensureMicCaptureRunning()
+        }
+    }
+
+    fun onForegrounded() {
+        if (!isRunning.get()) return
+        configureVoiceCommunicationRouting()
+        if (audioTrack == null) {
+            startPlaybackTrack()
+        }
+        if (micPermissionGranted) {
+            ensureMicCaptureRunning()
+        }
+    }
+
+    fun onBackgrounded() {
+        setPttPressed(false)
+        stopMicCapture()
     }
 
     fun stop() {
@@ -77,27 +99,7 @@ class DuplexAudioEngine(context: Context) {
         isPttActive.set(false)
         _micLevel.value = 0f
 
-        captureJob?.cancel()
-        captureJob = null
-
-        try {
-            echoCanceler?.release()
-        } catch (_: Exception) {
-        }
-        echoCanceler = null
-
-        try {
-            noiseSuppressor?.release()
-        } catch (_: Exception) {
-        }
-        noiseSuppressor = null
-
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
+        stopMicCapture()
 
         try {
             audioTrack?.pause()
@@ -116,6 +118,9 @@ class DuplexAudioEngine(context: Context) {
     }
 
     fun setPttPressed(pressed: Boolean) {
+        if (pressed && isRunning.get() && micPermissionGranted) {
+            ensureMicCaptureRunning()
+        }
         val prev = isPttActive.getAndSet(pressed)
         updateTrackVolume()
         if (!pressed && prev) {
@@ -183,7 +188,24 @@ class DuplexAudioEngine(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startWarmMicCapture() {
+    private fun ensureMicCaptureRunning() {
+        synchronized(micLock) {
+            val existing = audioRecord
+            val jobActive = captureJob?.isActive == true
+            if (existing != null &&
+                existing.state == AudioRecord.STATE_INITIALIZED &&
+                existing.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                jobActive
+            ) {
+                return
+            }
+            stopMicCaptureLocked()
+            startMicCaptureLocked()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMicCaptureLocked() {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -223,16 +245,47 @@ class DuplexAudioEngine(context: Context) {
             }
         }
 
-        record.startRecording()
+        try {
+            record.startRecording()
+        } catch (_: Exception) {
+            record.release()
+            return
+        }
         audioRecord = record
 
         captureJob = engineScope.launch {
             val pcmBuf = ByteArray(FRAME_BYTES_20MS)
             val shortView = ShortArray(FRAME_SAMPLES_20MS)
+            var consecutiveErrors = 0
 
             while (isActive && isRunning.get()) {
-                val readBytes = record.read(pcmBuf, 0, FRAME_BYTES_20MS)
-                if (readBytes <= 0) continue
+                val readBytes = try {
+                    record.read(pcmBuf, 0, FRAME_BYTES_20MS)
+                } catch (_: Exception) {
+                    -1
+                }
+
+                if (readBytes < 0) {
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 3) {
+                        // AudioRecord was invalidated by OS (e.g. backgrounding); recreate cleanly
+                        delay(150L)
+                        synchronized(micLock) {
+                            if (audioRecord === record && isRunning.get() && micPermissionGranted) {
+                                stopMicCaptureLocked()
+                                startMicCaptureLocked()
+                            }
+                        }
+                        return@launch
+                    }
+                    delay(20L)
+                    continue
+                }
+                consecutiveErrors = 0
+                if (readBytes == 0) {
+                    delay(5L)
+                    continue
+                }
 
                 if (isPttActive.get()) {
                     // Build wire packet: [0x03][pcm_s16le...]
@@ -257,6 +310,36 @@ class DuplexAudioEngine(context: Context) {
                 }
             }
         }
+    }
+
+    private fun stopMicCapture() {
+        synchronized(micLock) {
+            stopMicCaptureLocked()
+        }
+    }
+
+    private fun stopMicCaptureLocked() {
+        captureJob?.cancel()
+        captureJob = null
+
+        try {
+            echoCanceler?.release()
+        } catch (_: Exception) {
+        }
+        echoCanceler = null
+
+        try {
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        noiseSuppressor = null
+
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
+        audioRecord = null
     }
 
     @Suppress("DEPRECATION")
