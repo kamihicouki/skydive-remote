@@ -10,8 +10,10 @@ import Network
 /// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer immediately)
 ///
 /// Text wire protocol (UTF-8 JSON):
-/// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}`
-/// - `{"type":"preset","mode":"lan"|"mobile"}`
+/// - `{"type":"hello","host":"...","audioSampleRate":24000,"capabilities":["annotation_v1"]}` (Mac -> Android)
+/// - `{"type":"annotation","active":true|false,"x":0.5,"y":0.5,"w":0.1,"h":0.1,"source":"overlay_pixels"}` (Mac -> Android)
+/// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}` (Android -> Mac)
+/// - `{"type":"preset","mode":"lan"|"mobile"}` (Android -> Mac)
 /// - `{"type":"ping","ts":123456789}` -> replies `{"type":"pong","ts":123456789}`
 final class WebSocketRelayServer {
     private final class ClientSession {
@@ -34,9 +36,12 @@ final class WebSocketRelayServer {
     private var clients: [UUID: ClientSession] = [:]
     private let clientsLock = NSLock()
     private let authToken: String?
+    private let annotationDetectionEnabled: Bool
+    private var latestActiveAnnotationPayload: [String: Any]?
 
-    init(authToken: String? = nil) {
+    init(authToken: String? = nil, annotationDetectionEnabled: Bool = true) {
         self.authToken = authToken
+        self.annotationDetectionEnabled = annotationDetectionEnabled
     }
 
     func start(port: UInt16) throws {
@@ -87,6 +92,7 @@ final class WebSocketRelayServer {
         clientsLock.lock()
         let active = Array(clients.values)
         clients.removeAll()
+        latestActiveAnnotationPayload = nil
         clientsLock.unlock()
         for session in active {
             session.connection.cancel()
@@ -151,6 +157,26 @@ final class WebSocketRelayServer {
         }
     }
 
+    func broadcastAnnotation(payload: [String: Any], isActive: Bool) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        clientsLock.lock()
+        latestActiveAnnotationPayload = isActive ? payload : nil
+        let activeSessions = Array(clients.values)
+        clientsLock.unlock()
+        guard !activeSessions.isEmpty else { return }
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
+        for session in activeSessions {
+            session.connection.send(
+                content: data,
+                contentContext: context,
+                isComplete: true,
+                completion: .idempotent
+            )
+        }
+    }
+
     // MARK: - Client Handling
 
     private func accept(_ connection: NWConnection) {
@@ -191,12 +217,21 @@ final class WebSocketRelayServer {
     }
 
     private func sendHello(to session: ClientSession) {
+        let capabilities: [String] = annotationDetectionEnabled ? ["annotation_v1"] : []
         let payload: [String: Any] = [
             "type": "hello",
             "host": Host.current().localizedName ?? "MacBook",
-            "audioSampleRate": 24000
+            "audioSampleRate": 24000,
+            "capabilities": capabilities
         ]
         sendJSON(payload, to: session)
+
+        clientsLock.lock()
+        let activeAnnotation = latestActiveAnnotationPayload
+        clientsLock.unlock()
+        if let activeAnnotation = activeAnnotation {
+            sendJSON(activeAnnotation, to: session)
+        }
     }
 
     private func sendJSON(_ object: [String: Any], to session: ClientSession) {

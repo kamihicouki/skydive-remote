@@ -3,6 +3,7 @@ package jp.solutus.skydiveremote.network
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import jp.solutus.skydiveremote.tracking.AnnotationState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,6 +99,12 @@ class SkydiveRelayClient(
     private val _displayFrame = MutableStateFlow<DisplayFrame?>(null)
     val displayFrame: StateFlow<DisplayFrame?> = _displayFrame.asStateFlow()
 
+    private val _annotationState = MutableStateFlow(AnnotationState.Inactive)
+    val annotationState: StateFlow<AnnotationState> = _annotationState.asStateFlow()
+
+    private val _hostSupportsAnnotations = MutableStateFlow(false)
+    val hostSupportsAnnotations: StateFlow<Boolean> = _hostSupportsAnnotations.asStateFlow()
+
     private val _fps = MutableStateFlow(0)
     val fps: StateFlow<Int> = _fps.asStateFlow()
 
@@ -171,6 +178,8 @@ class SkydiveRelayClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _status.value = ConnectionStatus.CONNECTED
                 _statusMessage.value = "接続済み"
+                _annotationState.value = AnnotationState.Inactive
+                _hostSupportsAnnotations.value = false
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
                 startPingLoop()
@@ -209,6 +218,34 @@ class SkydiveRelayClient(
                     when (json.optString("type")) {
                         "hello" -> {
                             _remoteHostName.value = json.optString("host", "MacBook")
+                            val caps = json.optJSONArray("capabilities")
+                            var supportsAnn = false
+                            if (caps != null) {
+                                for (i in 0 until caps.length()) {
+                                    if (caps.optString(i) == "annotation_v1") {
+                                        supportsAnn = true
+                                        break
+                                    }
+                                }
+                            }
+                            _hostSupportsAnnotations.value = supportsAnn
+                        }
+
+                        "annotation" -> {
+                            val active = json.optBoolean("active", false)
+                            if (active) {
+                                _annotationState.value = AnnotationState(
+                                    active = true,
+                                    centerX = json.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f),
+                                    centerY = json.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f),
+                                    width = json.optDouble("w", 0.1).toFloat().coerceIn(0f, 1f),
+                                    height = json.optDouble("h", 0.1).toFloat().coerceIn(0f, 1f),
+                                    source = json.optString("source", "overlay_pixels"),
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                            } else {
+                                _annotationState.value = AnnotationState.Inactive
+                            }
                         }
 
                         "pong" -> {
@@ -234,6 +271,8 @@ class SkydiveRelayClient(
                 pingJob?.cancel()
                 _status.value = ConnectionStatus.DISCONNECTED
                 _statusMessage.value = "切断されました"
+                _annotationState.value = AnnotationState.Inactive
+                _hostSupportsAnnotations.value = false
                 _fps.value = 0
                 _rttMs.value = null
             }
@@ -242,6 +281,8 @@ class SkydiveRelayClient(
                 pingJob?.cancel()
                 _status.value = ConnectionStatus.ERROR
                 _statusMessage.value = "通信エラー: ${t.localizedMessage ?: "接続失敗"}"
+                _annotationState.value = AnnotationState.Inactive
+                _hostSupportsAnnotations.value = false
                 _fps.value = 0
                 _rttMs.value = null
             }
@@ -255,6 +296,8 @@ class SkydiveRelayClient(
         webSocket = null
         _status.value = ConnectionStatus.DISCONNECTED
         _statusMessage.value = "未接続"
+        _annotationState.value = AnnotationState.Inactive
+        _hostSupportsAnnotations.value = false
         _fps.value = 0
         _rttMs.value = null
     }
