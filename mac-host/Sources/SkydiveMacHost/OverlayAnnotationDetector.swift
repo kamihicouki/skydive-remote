@@ -373,6 +373,8 @@ final class OverlayAnnotationDetector: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    private static let clearBackgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
+
     private func makeOverlayStreamConfig() -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = overlayWidth
@@ -382,7 +384,7 @@ final class OverlayAnnotationDetector: NSObject, SCStreamOutput, SCStreamDelegat
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
+        config.backgroundColor = Self.clearBackgroundColor
         config.shouldBeOpaque = false
         return config
     }
