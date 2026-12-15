@@ -261,7 +261,7 @@ fun SkydiveRemoteScreen(
             )
 
             // Brief non-blocking feedback pill at bottom of viewport
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = actionToast != null && !showConnectionSheet,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -281,7 +281,7 @@ fun SkydiveRemoteScreen(
             }
 
             // Expandable LAN / Tailscale Connection Drawer
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showConnectionSheet,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
