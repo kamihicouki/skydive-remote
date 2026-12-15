@@ -65,9 +65,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onAppForegrounded()
+    }
+
     override fun onStop() {
         super.onStop()
-        // Safety guarantee: cut mic transmission immediately if app leaves foreground
-        viewModel.onPttReleased()
+        viewModel.onAppBackgrounded()
     }
 }

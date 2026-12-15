@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,7 +36,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CenterFocusStrong
-import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Mic
@@ -54,19 +52,19 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,8 +115,9 @@ fun SkydiveRemoteScreen(
     val cursorFollowZoom by viewModel.cursorFollowZoom.collectAsState()
     val isMobilePreset by viewModel.isMobilePreset.collectAsState()
     val isSpeakerMuted by viewModel.isSpeakerMuted.collectAsState()
-    val autoToggleVoiceOnPtt by viewModel.autoToggleVoiceOnPtt.collectAsState()
+    val actionToast by viewModel.actionToast.collectAsState()
 
+    val view = LocalView.current
     var showConnectionSheet by remember { mutableStateOf(true) }
 
     LaunchedEffect(status) {
@@ -137,19 +136,122 @@ fun SkydiveRemoteScreen(
             .navigationBarsPadding()
     ) {
         // ============================================================
-        // UPPER AREA (~54%): Live MacBook Display Viewport
+        // TOP STATUS BAR (Outside Display Viewport so Mac menu bar is NEVER covered)
+        // ============================================================
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = PanelDark,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clickable { showConnectionSheet = !showConnectionSheet }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val dotColor = when (status) {
+                        ConnectionStatus.CONNECTED -> ActiveGreen
+                        ConnectionStatus.CONNECTING -> Color(0xFFF59E0B)
+                        ConnectionStatus.ERROR -> DangerRed
+                        ConnectionStatus.DISCONNECTED -> TextMuted
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val title = if (status == ConnectionStatus.CONNECTED) {
+                        buildString {
+                            append(remoteHostName.ifEmpty { "MacBook" })
+                            append(" · ${fps}fps")
+                            rttMs?.let { append(" · ${it}ms") }
+                        }
+                    } else {
+                        statusMessage
+                    }
+                    Text(
+                        text = title,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Default.SettingsEthernet,
+                        contentDescription = "接続設定",
+                        tint = TextMuted,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = PanelDark,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.clickable {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.toggleStreamPreset()
+                    }
+                ) {
+                    Text(
+                        text = if (isMobilePreset) "Mobile省帯域" else "LAN高画質",
+                        color = if (isMobilePreset) Color(0xFFFBBF24) else AccentBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+
+                Surface(
+                    color = PanelDark,
+                    shape = CircleShape,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    IconButton(onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.toggleSpeakerMute()
+                    }) {
+                        Icon(
+                            imageVector = if (isSpeakerMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                            contentDescription = "Mac音声ミュート切替",
+                            tint = if (isSpeakerMuted) DangerRed else TextPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // UPPER AREA (~58%): Live MacBook Display Viewport
         // ============================================================
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.54f)
-                .padding(horizontal = 8.dp, vertical = 6.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .weight(0.58f)
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xFF05070A))
                 .border(
                     width = 1.dp,
                     color = if (isPttHeld) ActiveGreen else Color(0xFF263042),
-                    shape = RoundedCornerShape(16.dp)
+                    shape = RoundedCornerShape(14.dp)
                 )
         ) {
             MacDisplayViewport(
@@ -158,97 +260,28 @@ fun SkydiveRemoteScreen(
                 isConnected = status == ConnectionStatus.CONNECTED
             )
 
-            // Top HUD bar inside display viewport
-            Row(
+            // Brief non-blocking feedback pill at bottom of viewport
+            AnimatedVisibility(
+                visible = actionToast != null && !showConnectionSheet,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp)
             ) {
                 Surface(
-                    color = Color(0xCC111827),
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier.clickable { showConnectionSheet = !showConnectionSheet }
+                    color = Color(0xDD111827),
+                    shape = RoundedCornerShape(50)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val dotColor = when (status) {
-                            ConnectionStatus.CONNECTED -> ActiveGreen
-                            ConnectionStatus.CONNECTING -> Color(0xFFF59E0B)
-                            ConnectionStatus.ERROR -> DangerRed
-                            ConnectionStatus.DISCONNECTED -> TextMuted
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(dotColor)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        val title = if (status == ConnectionStatus.CONNECTED) {
-                            buildString {
-                                append(remoteHostName.ifEmpty { "MacBook" })
-                                append(" · ${fps}fps")
-                                rttMs?.let { append(" · ${it}ms") }
-                            }
-                        } else {
-                            statusMessage
-                        }
-                        Text(
-                            text = title,
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Default.SettingsEthernet,
-                            contentDescription = "接続設定",
-                            tint = TextMuted,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-
-                //Preset + Speaker Mute quick pill
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Surface(
-                        color = Color(0xCC111827),
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.clickable { viewModel.toggleStreamPreset() }
-                    ) {
-                        Text(
-                            text = if (isMobilePreset) "Mobile省帯域" else "LAN高画質",
-                            color = if (isMobilePreset) Color(0xFFFBBF24) else AccentBlue,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-
-                    Surface(
-                        color = Color(0xCC111827),
-                        shape = CircleShape,
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        IconButton(onClick = { viewModel.toggleSpeakerMute() }) {
-                            Icon(
-                                imageVector = if (isSpeakerMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
-                                contentDescription = "Mac音声ミュート切替",
-                                tint = if (isSpeakerMuted) DangerRed else TextPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
+                    Text(
+                        text = actionToast.orEmpty(),
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
                 }
             }
 
             // Expandable LAN / Tailscale Connection Drawer
-            androidx.compose.animation.AnimatedVisibility(
+            AnimatedVisibility(
                 visible = showConnectionSheet,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -266,51 +299,58 @@ fun SkydiveRemoteScreen(
         }
 
         // ============================================================
-        // LOWER AREA (~46%): Skydive Remote Controls + Hold-to-Talk Pad
+        // LOWER AREA (~42%): Clean Remote Controls + Hold-to-Talk Pad
         // ============================================================
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.46f)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .weight(0.42f)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Quick Skydive Shortcut Bar
+            // 1. Quick Control Bar (Cursor Follow, Toggle Skydive, Emergency Stop)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 QuickActionButton(
-                    label = "Voice ⌘D",
-                    icon = Icons.Default.GraphicEq,
-                    active = false,
-                    onClick = viewModel::triggerToggleVoice,
-                    modifier = Modifier.weight(1f)
+                    label = if (cursorFollowZoom) "カーソル追従" else "全体表示",
+                    icon = Icons.Default.CenterFocusStrong,
+                    active = cursorFollowZoom,
+                    enabled = true,
+                    onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.toggleCursorFollowZoom()
+                    },
+                    modifier = Modifier.weight(1.15f)
                 )
                 QuickActionButton(
                     label = "表示 ⌃Space",
                     icon = Icons.Default.OpenInNew,
                     active = false,
-                    onClick = viewModel::triggerToggleSkydive,
-                    modifier = Modifier.weight(1f)
-                )
-                QuickActionButton(
-                    label = "追従 2.2x",
-                    icon = Icons.Default.CenterFocusStrong,
-                    active = cursorFollowZoom,
-                    onClick = viewModel::toggleCursorFollowZoom,
+                    enabled = status == ConnectionStatus.CONNECTED,
+                    onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
+                        viewModel.triggerToggleSkydive()
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 FilledTonalButton(
-                    onClick = viewModel::triggerEmergencyStop,
+                    onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
+                        viewModel.triggerEmergencyStop()
+                    },
+                    enabled = status == ConnectionStatus.CONNECTED,
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = Color(0xFF3B1219),
-                        contentColor = Color(0xFFFCA5A5)
+                        contentColor = Color(0xFFFCA5A5),
+                        disabledContainerColor = Color(0xFF1F171A),
+                        disabledContentColor = TextMuted
                     ),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .weight(0.95f)
+                        .weight(0.85f)
                         .height(44.dp)
                 ) {
                     Icon(
@@ -323,39 +363,16 @@ fun SkydiveRemoteScreen(
                 }
             }
 
-            // 2. Quota-Saver Toggle + Mic Level Bar
-            Row(
+            // 2. Slim Live Mic Level Indicator
+            LinearProgressIndicator(
+                progress = { if (isPttHeld) micLevel else 0f },
+                color = ActiveGreen,
+                trackColor = CardDark,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(PanelDark)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "PTT連動で ⌘D 自動切替（待機枠の節約）",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    LinearProgressIndicator(
-                        progress = { if (isPttHeld) micLevel else 0f },
-                        color = ActiveGreen,
-                        trackColor = CardDark,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 5.dp, end = 12.dp)
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-                }
-                Switch(
-                    checked = autoToggleVoiceOnPtt,
-                    onCheckedChange = viewModel::setAutoToggleVoiceOnPtt
-                )
-            }
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+            )
 
             // 3. Large Ergonomic Push-to-Talk Pad
             PushToTalkPad(
@@ -383,29 +400,66 @@ private fun MacDisplayViewport(
     var manualScale by remember { mutableFloatStateOf(1f) }
     var manualOffset by remember { mutableStateOf(Offset.Zero) }
 
-    val targetAutoScale = if (cursorFollowZoom) 2.2f else manualScale
-    val animatedScale by animateFloatAsState(
-        targetValue = targetAutoScale,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "zoom_scale"
-    )
+    val containerW = containerSize.width.toFloat().coerceAtLeast(1f)
+    val containerH = containerSize.height.toFloat().coerceAtLeast(1f)
+    val bmpW = (frame?.bitmap?.width ?: 1280).toFloat().coerceAtLeast(1f)
+    val bmpH = (frame?.bitmap?.height ?: 800).toFloat().coerceAtLeast(1f)
+
+    // Exact rendered dimensions of ContentScale.Fit inside this Box
+    val fitScale = minOf(containerW / bmpW, containerH / bmpH)
+    val drawnW = bmpW * fitScale
+    val drawnH = bmpH * fitScale
+
+    // Height-fit zoom scale: fills viewport top-to-bottom cleanly (top & bottom edges flush)
+    // while panning horizontally to keep the Mac cursor centered.
+    val heightFitScale = (containerH / drawnH).coerceIn(1f, 3.0f)
 
     val cursorX = frame?.cursorX ?: 0.5f
     val cursorY = frame?.cursorY ?: 0.5f
 
-    val autoOffsetX = if (cursorFollowZoom && containerSize.width > 0) {
-        (0.5f - cursorX) * containerSize.width * (2.2f - 1f)
+    val targetScale = if (cursorFollowZoom) heightFitScale else manualScale
+    val scaledW = drawnW * targetScale
+    val scaledH = drawnH * targetScale
+    val maxPanX = ((scaledW - containerW) / 2f).coerceAtLeast(0f)
+    val maxPanY = ((scaledH - containerH) / 2f).coerceAtLeast(0f)
+
+    // Align Mac display bottom edge to Android viewport bottom edge whenever scaledH <= containerH;
+    // when taller than viewport, clamp cleanly between top edge (+maxPanY) and bottom edge (-maxPanY).
+    val targetOffsetX = if (cursorFollowZoom) {
+        ((0.5f - cursorX) * scaledW).coerceIn(-maxPanX, maxPanX)
     } else {
-        manualOffset.x
-    }
-    val autoOffsetY = if (cursorFollowZoom && containerSize.height > 0) {
-        (0.5f - cursorY) * containerSize.height * (2.2f - 1f)
-    } else {
-        manualOffset.y
+        manualOffset.x.coerceIn(-maxPanX, maxPanX)
     }
 
-    val animatedOffsetX by animateFloatAsState(targetValue = autoOffsetX, label = "offset_x")
-    val animatedOffsetY by animateFloatAsState(targetValue = autoOffsetY, label = "offset_y")
+    val targetOffsetY = if (cursorFollowZoom) {
+        if (scaledH <= containerH) {
+            (containerH - scaledH) / 2f
+        } else {
+            ((0.5f - cursorY) * scaledH).coerceIn(-maxPanY, maxPanY)
+        }
+    } else {
+        if (scaledH <= containerH) {
+            (containerH - scaledH) / 2f
+        } else {
+            manualOffset.y.coerceIn(-maxPanY, maxPanY)
+        }
+    }
+
+    val animatedScale by animateFloatAsState(
+        targetValue = targetScale,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "zoom_scale"
+    )
+    val animatedOffsetX by animateFloatAsState(
+        targetValue = targetOffsetX,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "offset_x"
+    )
+    val animatedOffsetY by animateFloatAsState(
+        targetValue = targetOffsetY,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "offset_y"
+    )
 
     Box(
         contentAlignment = Alignment.Center,
@@ -413,29 +467,31 @@ private fun MacDisplayViewport(
             .fillMaxSize()
             .clipToBounds()
             .onSizeChanged { containerSize = it }
-            .pointerInput(cursorFollowZoom) {
+            .pointerInput(cursorFollowZoom, drawnW, drawnH, containerSize) {
                 detectTapGestures(
                     onDoubleTap = {
                         if (!cursorFollowZoom) {
-                            manualScale = if (manualScale > 1.1f) 1f else 2.2f
+                            manualScale = if (manualScale > 1.1f) 1f else heightFitScale.coerceAtLeast(1.8f)
                             manualOffset = Offset.Zero
                         }
                     }
                 )
             }
-            .pointerInput(cursorFollowZoom) {
+            .pointerInput(cursorFollowZoom, drawnW, drawnH, containerSize) {
                 if (!cursorFollowZoom) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val newScale = (manualScale * zoom).coerceIn(1f, 4f)
                         manualScale = newScale
+                        val newScaledW = drawnW * newScale
+                        val newScaledH = drawnH * newScale
+                        val newMaxX = ((newScaledW - containerW) / 2f).coerceAtLeast(0f)
+                        val newMaxY = ((newScaledH - containerH) / 2f).coerceAtLeast(0f)
                         if (newScale <= 1.01f) {
                             manualOffset = Offset.Zero
                         } else {
-                            val maxX = (containerSize.width * (newScale - 1f)) / 2f
-                            val maxY = (containerSize.height * (newScale - 1f)) / 2f
                             manualOffset = Offset(
-                                x = (manualOffset.x + pan.x).coerceIn(-maxX, maxX),
-                                y = (manualOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                x = (manualOffset.x + pan.x).coerceIn(-newMaxX, newMaxX),
+                                y = (manualOffset.y + pan.y).coerceIn(-newMaxY, newMaxY)
                             )
                         }
                     }
@@ -461,24 +517,21 @@ private fun MacDisplayViewport(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Subtle cursor highlight ring so user can track Skydive pointer on small screen
                 if (cursorFollowZoom) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val bmpW = frame.bitmap.width.toFloat().coerceAtLeast(1f)
-                        val bmpH = frame.bitmap.height.toFloat().coerceAtLeast(1f)
-                        val scaleFit = minOf(size.width / bmpW, size.height / bmpH)
-                        val drawnW = bmpW * scaleFit
-                        val drawnH = bmpH * scaleFit
-                        val left = (size.width - drawnW) / 2f
-                        val top = (size.height - drawnH) / 2f
+                        val cFit = minOf(size.width / bmpW, size.height / bmpH)
+                        val cDrawnW = bmpW * cFit
+                        val cDrawnH = bmpH * cFit
+                        val left = (size.width - cDrawnW) / 2f
+                        val top = (size.height - cDrawnH) / 2f
 
-                        val px = left + cursorX * drawnW
-                        val py = top + cursorY * drawnH
+                        val px = left + cursorX * cDrawnW
+                        val py = top + cursorY * cDrawnH
                         drawCircle(
-                            color = Color(0x883B82F6),
-                            radius = 12.dp.toPx(),
+                            color = Color(0x993B82F6),
+                            radius = 10.dp.toPx(),
                             center = Offset(px, py),
-                            style = Stroke(width = 2.dp.toPx())
+                            style = Stroke(width = 1.8.dp.toPx())
                         )
                     }
                 }
@@ -496,7 +549,7 @@ private fun MacDisplayViewport(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Mac側で `swift run skydive-mac-host` を起動し、同じWi-Fi（またはTailscale IP）に接続してください。ピンチ操作またはダブルタップで画面を拡大できます。",
+                    text = "Mac側で `start-mac-host.command` を起動し、同じWi-Fi（またはTailscale IP）に接続してください。",
                     color = TextMuted,
                     fontSize = 12.sp
                 )
@@ -593,16 +646,20 @@ private fun QuickActionButton(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     active: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     FilledTonalButton(
         onClick = onClick,
+        enabled = enabled,
         colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = if (active) Color(0xFF1E3A8A) else CardDark,
-            contentColor = if (active) Color(0xFF93C5FD) else TextPrimary
+            contentColor = if (active) Color(0xFF93C5FD) else TextPrimary,
+            disabledContainerColor = Color(0xFF151A24),
+            disabledContentColor = TextMuted
         ),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
         shape = RoundedCornerShape(12.dp),
         modifier = modifier.height(44.dp)
     ) {
@@ -623,6 +680,18 @@ private fun PushToTalkPad(
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
+    val currentConnected by rememberUpdatedState(isConnected)
+    val currentHasMic by rememberUpdatedState(hasMicPermission)
+    val currentRequestMic by rememberUpdatedState(onRequestMicPermission)
+    val currentPressStart by rememberUpdatedState(onPressStart)
+    val currentPressEnd by rememberUpdatedState(onPressEnd)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            currentPressEnd()
+        }
+    }
+
     val bgTop by animateColorAsState(
         targetValue = when {
             !hasMicPermission || !isConnected -> Color(0xFF1F2937)
@@ -650,26 +719,26 @@ private fun PushToTalkPad(
                 color = if (isPttHeld) Color(0xFF6EE7B7) else Color(0xFF3B82F6).copy(alpha = 0.45f),
                 shape = RoundedCornerShape(22.dp)
             )
-            .pointerInput(isConnected, hasMicPermission) {
+            .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    if (!hasMicPermission) {
-                        onRequestMicPermission()
+                    if (!currentHasMic) {
+                        currentRequestMic()
                         waitForUpOrCancellation()
                         return@awaitEachGesture
                     }
-                    if (!isConnected) {
+                    if (!currentConnected) {
                         waitForUpOrCancellation()
                         return@awaitEachGesture
                     }
 
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                    onPressStart()
+                    currentPressStart()
                     try {
                         waitForUpOrCancellation()
                     } finally {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onPressEnd()
+                        currentPressEnd()
                     }
                 }
             }
@@ -682,7 +751,7 @@ private fun PushToTalkPad(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(58.dp)
+                    .size(62.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = if (isPttHeld) 0.24f else 0.12f))
             ) {
@@ -690,7 +759,7 @@ private fun PushToTalkPad(
                     imageVector = Icons.Default.Mic,
                     contentDescription = "Push to Talk",
                     tint = Color.White,
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier.size(34.dp)
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
