@@ -23,13 +23,20 @@ struct StreamPreset: Equatable {
 /// Captures both the live MacBook display (GPU-scaled JPEG + cursor coordinates)
 /// and internal macOS system audio (24 kHz mono Int16 PCM, excluding own process)
 /// via ScreenCaptureKit so Skydive's voice never loops back into BlackHole 2ch.
+///
+/// Automatically recovers and restarts capture when macOS stops SCStream due to
+/// display sleep/wake, lock screen transitions, or resolution changes.
 final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideoFrame: ((_ jpegData: Data, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
     var onAudioChunk: ((_ pcm24kMonoInt16LE: Data) -> Void)?
+    var onDisplayRecovered: ((SCDisplay) -> Void)?
 
     private var stream: SCStream?
     private(set) var activeDisplay: SCDisplay?
     private var currentPreset: StreamPreset = .lan
+    private var requestedDisplayIndex: Int = 0
+    private var isManuallyStopped: Bool = false
+    private var recoveryTask: Task<Void, Never>?
 
     private let videoQueue = DispatchQueue(label: "jp.solutus.skydive.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "jp.solutus.skydive.audio", qos: .userInteractive)
@@ -41,7 +48,21 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @discardableResult
     func start(displayIndex: Int = 0, preset: StreamPreset = .lan) async throws -> SCDisplay {
-        self.currentPreset = preset
+        isManuallyStopped = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        requestedDisplayIndex = displayIndex
+        currentPreset = preset
+
+        return try await startCaptureInternal(displayIndex: displayIndex, preset: preset)
+    }
+
+    private func startCaptureInternal(displayIndex: Int, preset: StreamPreset) async throws -> SCDisplay {
+        if let existing = stream {
+            try? await existing.stopCapture()
+            stream = nil
+        }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else {
             throw NSError(domain: "ScreenAndAudioCapturer", code: -1, userInfo: [
@@ -67,20 +88,25 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func updatePreset(_ preset: StreamPreset) {
-        guard preset != currentPreset, let stream = stream, let display = activeDisplay else { return }
+        guard preset != currentPreset else { return }
         currentPreset = preset
+        guard let stream = stream, let display = activeDisplay else { return }
         let config = makeStreamConfiguration(for: display, preset: preset)
         Task {
             do {
                 try await stream.updateConfiguration(config)
                 print("[Capture] プリセット切替完了: \(preset.name) (\(config.width)x\(config.height) @ \(preset.fps)fps)")
             } catch {
-                print("[Capture] プリセット更新失敗: \(error.localizedDescription)")
+                print("[Capture] プリセット更新失敗 (\(error.localizedDescription))。ストリーム再起動を試みます...")
+                scheduleStreamRecovery()
             }
         }
     }
 
     func stop() async {
+        isManuallyStopped = true
+        recoveryTask?.cancel()
+        recoveryTask = nil
         if let stream = stream {
             try? await stream.stopCapture()
             self.stream = nil
@@ -112,10 +138,45 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return config
     }
 
-    // MARK: - SCStreamDelegate
+    // MARK: - SCStreamDelegate & Auto-Recovery
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        print("[Capture] ストリーム停止エラー: \(error.localizedDescription)")
+        print("[Capture] ストリーム停止検知: \(error.localizedDescription)")
+        guard !isManuallyStopped else { return }
+        self.stream = nil
+        scheduleStreamRecovery()
+    }
+
+    private func scheduleStreamRecovery() {
+        guard !isManuallyStopped else { return }
+        recoveryTask?.cancel()
+        let targetIndex = requestedDisplayIndex
+        let targetPreset = currentPreset
+
+        recoveryTask = Task { [weak self] in
+            var attempt = 0
+            while !Task.isCancelled {
+                guard let self = self, !self.isManuallyStopped else { return }
+                let delaySeconds = min(pow(1.8, Double(attempt)), 10.0)
+                let delayNs = UInt64(delaySeconds * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, !self.isManuallyStopped else { return }
+
+                attempt += 1
+                do {
+                    print("[Capture] ストリーム自動復旧を試行中 (#\(attempt))...")
+                    let recoveredDisplay = try await self.startCaptureInternal(
+                        displayIndex: targetIndex,
+                        preset: self.currentPreset.name.isEmpty ? targetPreset : self.currentPreset
+                    )
+                    print("[Capture] ストリーム自動復旧に成功しました。")
+                    self.onDisplayRecovered?(recoveredDisplay)
+                    return
+                } catch {
+                    print("[Capture] 自動復旧失敗 (#\(attempt)): \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     // MARK: - SCStreamOutput

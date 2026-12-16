@@ -1,7 +1,6 @@
 package jp.solutus.skydiveremote.ui
 
 import android.view.HapticFeedbackConstants
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -36,12 +35,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AssistChip
@@ -83,6 +85,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -121,6 +125,8 @@ fun SkydiveRemoteScreen(
     val micLevel by viewModel.micLevel.collectAsState()
     val discoveredHosts by viewModel.discoveredHosts.collectAsState()
     val endpointText by viewModel.endpointText.collectAsState()
+    val tokenText by viewModel.tokenText.collectAsState()
+    val reconnectAttempt by viewModel.reconnectAttempt.collectAsState()
     val isPttHeld by viewModel.isPttHeld.collectAsState()
     val followMode by viewModel.followMode.collectAsState()
     val isMobilePreset by viewModel.isMobilePreset.collectAsState()
@@ -141,10 +147,10 @@ fun SkydiveRemoteScreen(
 
     val isFollowingAnnotation = followMode.usesAnnotation && annotationState.isFreshActive(clockNowMs)
 
-    LaunchedEffect(status) {
+    LaunchedEffect(status, reconnectAttempt) {
         if (status == ConnectionStatus.CONNECTED) {
             showConnectionSheet = false
-        } else if (status == ConnectionStatus.ERROR) {
+        } else if (status == ConnectionStatus.ERROR && reconnectAttempt == 0) {
             showConnectionSheet = true
         }
     }
@@ -177,11 +183,11 @@ fun SkydiveRemoteScreen(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val dotColor = when (status) {
-                        ConnectionStatus.CONNECTED -> ActiveGreen
-                        ConnectionStatus.CONNECTING -> Color(0xFFF59E0B)
-                        ConnectionStatus.ERROR -> DangerRed
-                        ConnectionStatus.DISCONNECTED -> TextMuted
+                    val dotColor = when {
+                        status == ConnectionStatus.CONNECTED -> ActiveGreen
+                        status == ConnectionStatus.CONNECTING || reconnectAttempt > 0 -> AnnotationAmber
+                        status == ConnectionStatus.ERROR -> DangerRed
+                        else -> TextMuted
                     }
                     Box(
                         modifier = Modifier
@@ -316,9 +322,12 @@ fun SkydiveRemoteScreen(
             ) {
                 ConnectionSettingsOverlay(
                     endpointText = endpointText,
+                    tokenText = tokenText,
                     status = status,
+                    isAutoReconnecting = reconnectAttempt > 0,
                     discoveredHosts = discoveredHosts.map { "${it.serviceName} (${it.endpoint})" to it.endpoint },
                     onEndpointChange = viewModel::updateEndpoint,
+                    onTokenChange = viewModel::updateToken,
                     onConnect = { ep -> viewModel.connect(ep) },
                     onDisconnect = viewModel::disconnect
                 )
@@ -596,12 +605,18 @@ private fun MacDisplayViewport(
 @Composable
 private fun ConnectionSettingsOverlay(
     endpointText: String,
+    tokenText: String,
     status: ConnectionStatus,
+    isAutoReconnecting: Boolean,
     discoveredHosts: List<Pair<String, String>>,
     onEndpointChange: (String) -> Unit,
+    onTokenChange: (String) -> Unit,
     onConnect: (String?) -> Unit,
     onDisconnect: () -> Unit
 ) {
+    var showTokenField by remember { mutableStateOf(tokenText.isNotEmpty()) }
+    var revealToken by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -638,6 +653,16 @@ private fun ConnectionSettingsOverlay(
                 onValueChange = onEndpointChange,
                 label = { Text("Mac IP:Port (LAN / Tailscale)", fontSize = 11.sp) },
                 singleLine = true,
+                trailingIcon = {
+                    IconButton(onClick = { showTokenField = !showTokenField }) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = "認証トークン設定",
+                            tint = if (tokenText.isNotEmpty() || showTokenField) AccentBlue else TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = TextPrimary,
                     unfocusedTextColor = TextPrimary,
@@ -649,7 +674,10 @@ private fun ConnectionSettingsOverlay(
                 modifier = Modifier.weight(1f)
             )
 
-            if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) {
+            if (status == ConnectionStatus.CONNECTED ||
+                status == ConnectionStatus.CONNECTING ||
+                isAutoReconnecting
+            ) {
                 Button(
                     onClick = onDisconnect,
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
@@ -658,7 +686,7 @@ private fun ConnectionSettingsOverlay(
                 ) {
                     Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("切断", fontSize = 13.sp)
+                    Text(if (isAutoReconnecting) "停止" else "切断", fontSize = 13.sp)
                 }
             } else {
                 Button(
@@ -672,6 +700,39 @@ private fun ConnectionSettingsOverlay(
                     Text("接続", fontSize = 13.sp)
                 }
             }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(visible = showTokenField || tokenText.isNotEmpty()) {
+            OutlinedTextField(
+                value = tokenText,
+                onValueChange = onTokenChange,
+                label = { Text("認証トークン (Mac側 --token 指定時)", fontSize = 11.sp) },
+                singleLine = true,
+                visualTransformation = if (revealToken) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailingIcon = {
+                    IconButton(onClick = { revealToken = !revealToken }) {
+                        Icon(
+                            imageVector = if (revealToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "トークン表示切替",
+                            tint = TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedBorderColor = AccentBlue,
+                    unfocusedBorderColor = Color(0xFF374151),
+                    focusedLabelColor = AccentBlue,
+                    unfocusedLabelColor = TextMuted
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

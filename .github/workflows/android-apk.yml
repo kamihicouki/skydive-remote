@@ -25,11 +25,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
-      - run: gradle -p android-app assembleDebug --stacktrace
+      - name: Run Unit Tests
+        run: gradle -p android-app testDebugUnitTest --stacktrace
+      - name: Build Persistently-Signed APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            gradle -p android-app assembleRelease --stacktrace
+            cp android-app/app/build/outputs/apk/release/app-release.apk dist/skydive-remote.apk
+          else
+            gradle -p android-app assembleDebug --stacktrace
+            cp android-app/app/build/outputs/apk/debug/app-debug.apk dist/skydive-remote.apk
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: skydive-remote-debug
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          name: skydive-remote-apk
+          path: dist/skydive-remote.apk
           if-no-files-found: error
   publish:
     needs: build
@@ -40,9 +58,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: skydive-remote-debug
+          name: skydive-remote-apk
           path: dist
-      - name: Publish debug APK
+      - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/app-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Debug APK ${GITHUB_SHA:0:7}" --notes "Automated debug build. Signing key changes on each run; uninstall the previous build before updating." --prerelease
+        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/skydive-remote.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive Remote APK ${GITHUB_SHA:0:7}" --notes "Automated APK build with persistent signing key (supports in-place upgrades over v0.4.0+ builds without uninstalling)." --prerelease

@@ -10,7 +10,8 @@ import Network
 /// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer immediately)
 ///
 /// Text wire protocol (UTF-8 JSON):
-/// - `{"type":"hello","host":"...","audioSampleRate":24000,"capabilities":["annotation_v1"]}` (Mac -> Android)
+/// - `{"type":"hello","host":"...","audioSampleRate":24000,"authRequired":false,"capabilities":["annotation_v1","auth_v1"]}` (Mac -> Android)
+/// - `{"type":"auth","token":"..."}` -> replies `{"type":"auth_ok"}` or `{"type":"auth_error","message":"..."}`
 /// - `{"type":"annotation","active":true|false,"x":0.5,"y":0.5,"w":0.1,"h":0.1,"source":"overlay_pixels"}` (Mac -> Android)
 /// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}` (Android -> Mac)
 /// - `{"type":"preset","mode":"lan"|"mobile"}` (Android -> Mac)
@@ -20,9 +21,11 @@ final class WebSocketRelayServer {
         let id = UUID()
         let connection: NWConnection
         var isSendingVideo: Bool = false
+        var isAuthenticated: Bool
 
-        init(connection: NWConnection) {
+        init(connection: NWConnection, initiallyAuthenticated: Bool) {
             self.connection = connection
+            self.isAuthenticated = initiallyAuthenticated
         }
     }
 
@@ -30,6 +33,7 @@ final class WebSocketRelayServer {
     var onPttReleased: (() -> Void)?
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
     var onPresetRequested: ((StreamPreset) -> Void)?
+    var onClientCountChanged: ((Int) -> Void)?
 
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "jp.solutus.skydive.ws", qos: .userInteractive)
@@ -39,8 +43,21 @@ final class WebSocketRelayServer {
     private let annotationDetectionEnabled: Bool
     private var latestActiveAnnotationPayload: [String: Any]?
 
+    private var requiresAuth: Bool {
+        if let token = authToken, !token.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    var connectedClientCount: Int {
+        clientsLock.lock()
+        defer { clientsLock.unlock() }
+        return clients.values.filter(\.isAuthenticated).count
+    }
+
     init(authToken: String? = nil, annotationDetectionEnabled: Bool = true) {
-        self.authToken = authToken
+        self.authToken = authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.annotationDetectionEnabled = annotationDetectionEnabled
     }
 
@@ -67,10 +84,11 @@ final class WebSocketRelayServer {
         let hostLabel = Host.current().localizedName ?? "MacBook-Skydive"
         nwListener.service = NWListener.Service(name: hostLabel, type: "_skydive-remote._tcp")
 
-        nwListener.stateUpdateHandler = { state in
+        nwListener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                print("[Server] WebSocket 待受開始: ws://0.0.0.0:\(port) (Bonjour: \(hostLabel)._skydive-remote._tcp)")
+                let authLabel = (self?.requiresAuth == true) ? "トークン認証必須" : "LAN信頼モード"
+                print("[Server] WebSocket 待受開始: ws://0.0.0.0:\(port) (Bonjour: \(hostLabel)._skydive-remote._tcp, \(authLabel))")
             case .failed(let error):
                 print("[Server] リスナー失敗: \(error.localizedDescription)")
             default:
@@ -97,14 +115,13 @@ final class WebSocketRelayServer {
         for session in active {
             session.connection.cancel()
         }
+        onClientCountChanged?(0)
     }
 
     // MARK: - Broadcasting
 
     func broadcastVideoFrame(jpegData: Data, cursorX: UInt16, cursorY: UInt16) {
-        clientsLock.lock()
-        let activeSessions = Array(clients.values)
-        clientsLock.unlock()
+        let activeSessions = authenticatedSessions()
         guard !activeSessions.isEmpty else { return }
 
         var packet = Data(capacity: 5 + jpegData.count)
@@ -135,9 +152,7 @@ final class WebSocketRelayServer {
     }
 
     func broadcastSystemAudio(pcmData: Data) {
-        clientsLock.lock()
-        let activeSessions = Array(clients.values)
-        clientsLock.unlock()
+        let activeSessions = authenticatedSessions()
         guard !activeSessions.isEmpty else { return }
 
         var packet = Data(capacity: 1 + pcmData.count)
@@ -161,7 +176,7 @@ final class WebSocketRelayServer {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         clientsLock.lock()
         latestActiveAnnotationPayload = isActive ? payload : nil
-        let activeSessions = Array(clients.values)
+        let activeSessions = clients.values.filter(\.isAuthenticated)
         clientsLock.unlock()
         guard !activeSessions.isEmpty else { return }
 
@@ -177,10 +192,16 @@ final class WebSocketRelayServer {
         }
     }
 
+    private func authenticatedSessions() -> [ClientSession] {
+        clientsLock.lock()
+        defer { clientsLock.unlock() }
+        return clients.values.filter(\.isAuthenticated)
+    }
+
     // MARK: - Client Handling
 
     private func accept(_ connection: NWConnection) {
-        let session = ClientSession(connection: connection)
+        let session = ClientSession(connection: connection, initiallyAuthenticated: !requiresAuth)
         clientsLock.lock()
         clients[session.id] = session
         clientsLock.unlock()
@@ -190,6 +211,9 @@ final class WebSocketRelayServer {
             case .ready:
                 print("[Server] Android クライアント接続: \(connection.endpoint)")
                 self?.sendHello(to: session)
+                if session.isAuthenticated {
+                    self?.notifyAuthenticatedClientCount()
+                }
                 self?.receiveNext(from: session)
             case .failed(let err):
                 print("[Server] クライアント切断 (\(err.localizedDescription))")
@@ -206,26 +230,41 @@ final class WebSocketRelayServer {
     private func removeSession(_ id: UUID) {
         clientsLock.lock()
         let removed = clients.removeValue(forKey: id)
-        let remainingCount = clients.count
+        let remainingAuthCount = clients.values.filter(\.isAuthenticated).count
         clientsLock.unlock()
         if removed != nil {
-            if remainingCount == 0 {
+            if remainingAuthCount == 0 {
                 onPttReleased?()
             }
-            print("[Server] クライアント終了 (残り接続数: \(remainingCount))")
+            onClientCountChanged?(remainingAuthCount)
+            print("[Server] クライアント終了 (残り認証済接続数: \(remainingAuthCount))")
         }
     }
 
+    private func notifyAuthenticatedClientCount() {
+        onClientCountChanged?(connectedClientCount)
+    }
+
     private func sendHello(to session: ClientSession) {
-        let capabilities: [String] = annotationDetectionEnabled ? ["annotation_v1"] : []
+        var capabilities: [String] = ["auth_v1"]
+        if annotationDetectionEnabled {
+            capabilities.insert("annotation_v1", at: 0)
+        }
         let payload: [String: Any] = [
             "type": "hello",
             "host": Host.current().localizedName ?? "MacBook",
             "audioSampleRate": 24000,
+            "authRequired": requiresAuth,
             "capabilities": capabilities
         ]
         sendJSON(payload, to: session)
 
+        if session.isAuthenticated {
+            sendLatestActiveAnnotationIfPresent(to: session)
+        }
+    }
+
+    private func sendLatestActiveAnnotationIfPresent(to session: ClientSession) {
         clientsLock.lock()
         let activeAnnotation = latestActiveAnnotationPayload
         clientsLock.unlock()
@@ -234,11 +273,31 @@ final class WebSocketRelayServer {
         }
     }
 
-    private func sendJSON(_ object: [String: Any], to session: ClientSession) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+    private func sendJSON(_ object: [String: Any], to session: ClientSession, completion: (() -> Void)? = nil) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else {
+            completion?()
+            return
+        }
         let meta = NWProtocolWebSocket.Metadata(opcode: .text)
         let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
-        session.connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
+        if let completion = completion {
+            session.connection.send(
+                content: data,
+                contentContext: context,
+                isComplete: true,
+                completion: .contentProcessed { _ in completion() }
+            )
+        } else {
+            session.connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
+        }
+    }
+
+    private func rejectUnauthenticated(_ session: ClientSession, message: String) {
+        print("[Server] 認証失敗のためクライアントを切断: \(session.connection.endpoint)")
+        sendJSON(["type": "auth_error", "message": message], to: session) { [weak self] in
+            session.connection.cancel()
+            self?.removeSession(session.id)
+        }
     }
 
     private func receiveNext(from session: ClientSession) {
@@ -256,7 +315,7 @@ final class WebSocketRelayServer {
                let wsMeta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
                 switch wsMeta.opcode {
                 case .binary:
-                    self.handleBinaryFrame(data)
+                    self.handleBinaryFrame(data, from: session)
                 case .text:
                     self.handleTextFrame(data, from: session)
                 case .close:
@@ -272,7 +331,8 @@ final class WebSocketRelayServer {
         }
     }
 
-    private func handleBinaryFrame(_ data: Data) {
+    private func handleBinaryFrame(_ data: Data, from session: ClientSession) {
+        guard session.isAuthenticated else { return }
         let packetType = data[data.startIndex]
         switch packetType {
         case 0x03:
@@ -293,10 +353,42 @@ final class WebSocketRelayServer {
             return
         }
 
-        if let requiredToken = authToken, !requiredToken.isEmpty {
-            let clientToken = json["token"] as? String
-            if clientToken != requiredToken && type != "ping" {
-                sendJSON(["type": "error", "message": "Invalid token"], to: session)
+        if type == "ping" {
+            let ts = json["ts"] as? Int64 ?? 0
+            sendJSON(["type": "pong", "ts": ts], to: session)
+            return
+        }
+
+        if type == "auth" {
+            if let requiredToken = authToken, !requiredToken.isEmpty {
+                let provided = (json["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if provided == requiredToken {
+                    let wasAuthenticated = session.isAuthenticated
+                    session.isAuthenticated = true
+                    sendJSON(["type": "auth_ok"], to: session)
+                    if !wasAuthenticated {
+                        sendLatestActiveAnnotationIfPresent(to: session)
+                        notifyAuthenticatedClientCount()
+                        print("[Server] クライアント認証成功: \(session.connection.endpoint)")
+                    }
+                } else {
+                    rejectUnauthenticated(session, message: "認証トークンが一致しません")
+                }
+            } else {
+                session.isAuthenticated = true
+                sendJSON(["type": "auth_ok"], to: session)
+            }
+            return
+        }
+
+        if let requiredToken = authToken, !requiredToken.isEmpty, !session.isAuthenticated {
+            let inlineToken = (json["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if inlineToken == requiredToken {
+                session.isAuthenticated = true
+                sendLatestActiveAnnotationIfPresent(to: session)
+                notifyAuthenticatedClientCount()
+            } else {
+                rejectUnauthenticated(session, message: "認証トークンが必要です")
                 return
             }
         }
@@ -311,9 +403,6 @@ final class WebSocketRelayServer {
             if let mode = json["mode"] as? String {
                 onPresetRequested?(StreamPreset.from(mode: mode))
             }
-        case "ping":
-            let ts = json["ts"] as? Int64 ?? 0
-            sendJSON(["type": "pong", "ts": ts], to: session)
         default:
             break
         }
