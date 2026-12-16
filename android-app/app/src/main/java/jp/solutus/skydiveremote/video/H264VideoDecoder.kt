@@ -2,7 +2,7 @@ package jp.solutus.skydiveremote.video
 
 import android.graphics.Bitmap
 import android.media.Image
-import android.media.ImageFormat
+import android.graphics.ImageFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
