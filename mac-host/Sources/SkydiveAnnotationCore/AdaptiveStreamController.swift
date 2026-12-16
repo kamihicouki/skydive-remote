@@ -183,8 +183,8 @@ public final class AdaptiveStreamController {
         }
 
         // Moderate congestion: RTT > 120 ms degrades by one tier respecting step cooldown
-        let recentMeanRtt = rollingMeanRtt(since: nil)
-        if clampedMs > moderateCongestionRttMs || (recentMeanRtt ?? 0.0) > Double(moderateCongestionRttMs) {
+        let postStepMeanRtt = rollingMeanRtt(since: lastCongestionAt, minSampleCount: 2)
+        if clampedMs > moderateCongestionRttMs || (postStepMeanRtt ?? 0.0) > Double(moderateCongestionRttMs) {
             cleanSince = timestamp
             lastCongestionAt = timestamp
             if currentTierIndex < saverIndex && canStep(at: timestamp) {
