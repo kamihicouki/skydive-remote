@@ -15,6 +15,7 @@ import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.NetworkConnectivityMonitor
 import jp.solutus.skydiveremote.network.ReconnectPolicy
 import jp.solutus.skydiveremote.network.SkydiveRelayClient
+import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.service.SkydiveForegroundService
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
@@ -32,7 +33,8 @@ import kotlin.random.Random
 
 /**
  * Application-scoped shared session holding the WebSocket relay, audio engine, Bonjour discovery,
- * saved LAN/Tailscale connection profiles, remote pointer/text controls, and Foreground Service.
+ * saved LAN/Tailscale connection profiles, adaptive H.264/JPEG + IMA-ADPCM streaming modes,
+ * remote pointer/text controls, and Foreground Service.
  */
 class SkydiveSessionRepository(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("skydive_remote_prefs", Context.MODE_PRIVATE)
@@ -59,6 +61,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val annotationState: StateFlow<AnnotationState> = relayClient.annotationState
     val hostSupportsAnnotations: StateFlow<Boolean> = relayClient.hostSupportsAnnotations
     val hostSupportsRemoteInput: StateFlow<Boolean> = relayClient.hostSupportsRemoteInput
+    val hostSupportsH264: StateFlow<Boolean> = relayClient.hostSupportsH264
+    val hostSupportsAdpcmAudio: StateFlow<Boolean> = relayClient.hostSupportsAdpcmAudio
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
     val micLevel: StateFlow<Float> = audioEngine.micLevel
@@ -91,8 +95,10 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private val _isRemoteTouchEnabled = MutableStateFlow(false)
     val isRemoteTouchEnabled: StateFlow<Boolean> = _isRemoteTouchEnabled.asStateFlow()
 
-    private val _isMobilePreset = MutableStateFlow(false)
-    val isMobilePreset: StateFlow<Boolean> = _isMobilePreset.asStateFlow()
+    private val _streamQualityMode = MutableStateFlow(
+        StreamQualityMode.fromPref(prefs.getString("stream_quality_mode", null))
+    )
+    val streamQualityMode: StateFlow<StreamQualityMode> = _streamQualityMode.asStateFlow()
 
     private val _isSpeakerMuted = MutableStateFlow(false)
     val isSpeakerMuted: StateFlow<Boolean> = _isSpeakerMuted.asStateFlow()
@@ -109,11 +115,22 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private var toastJob: Job? = null
 
     init {
+        relayClient.setDesiredQualityMode(_streamQualityMode.value)
         audioEngine.onPttAudioFrame = { packet ->
             relayClient.sendPttAudioPacket(packet)
         }
         audioEngine.onPttReleasedPacket = {
             relayClient.sendPttReleaseFlush()
+        }
+        relayClient.onH264HardwareFallback = {
+            scope.launch {
+                if (_streamQualityMode.value == StreamQualityMode.H264_HARDWARE) {
+                    _streamQualityMode.value = StreamQualityMode.AUTO_ADAPTIVE
+                    prefs.edit().putString("stream_quality_mode", StreamQualityMode.AUTO_ADAPTIVE.prefKey).apply()
+                    relayClient.setDesiredQualityMode(StreamQualityMode.AUTO_ADAPTIVE)
+                    showActionFeedback("端末デコーダ制限のため Auto最適化 (JPEG) に自動切替しました")
+                }
+            }
         }
         relayClient.onConnected = {
             scope.launch {
@@ -128,12 +145,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
                         endpoint = activeAttemptEndpoint,
                         token = activeAttemptToken,
                         defaultName = defaultLabel,
-                        preferMobilePreset = _isMobilePreset.value
+                        preferMobilePreset = (_streamQualityMode.value == StreamQualityMode.MOBILE_SAVER)
                     )
                     _savedProfiles.value = profileStore.listProfiles()
-                }
-                if (_isMobilePreset.value) {
-                    relayClient.sendPreset("mobile")
                 }
                 syncForegroundService()
             }
@@ -269,7 +283,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             name = cleanName,
             endpoint = ep,
             token = _tokenText.value.trim(),
-            preferMobilePreset = _isMobilePreset.value,
+            preferMobilePreset = (_streamQualityMode.value == StreamQualityMode.MOBILE_SAVER),
             lastConnectedAtMs = existing?.lastConnectedAtMs ?: System.currentTimeMillis()
         )
         _savedProfiles.value = profileStore.upsert(profile)
@@ -279,8 +293,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
     fun connectToProfile(profile: ConnectionProfile) {
         _endpointText.value = profile.endpoint
         _tokenText.value = profile.token
-        if (profile.preferMobilePreset != _isMobilePreset.value) {
-            _isMobilePreset.value = profile.preferMobilePreset
+        if (profile.preferMobilePreset && _streamQualityMode.value != StreamQualityMode.MOBILE_SAVER) {
+            _streamQualityMode.value = StreamQualityMode.MOBILE_SAVER
+            relayClient.setDesiredQualityMode(StreamQualityMode.MOBILE_SAVER)
         }
         connect(profile.endpoint)
     }
@@ -310,7 +325,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             hasMicPermission = hasMicPermission,
             startLocalMic = !_isCarSessionActive.value && isPhoneInForeground
         )
-        relayClient.connect(target, token)
+        relayClient.connect(target, token, _streamQualityMode.value)
         syncForegroundService()
     }
 
@@ -354,7 +369,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             if (nextCandidate != null) {
                 activeAttemptEndpoint = nextCandidate.first
                 activeAttemptToken = nextCandidate.second
-                relayClient.connect(nextCandidate.first, nextCandidate.second)
+                relayClient.connect(nextCandidate.first, nextCandidate.second, _streamQualityMode.value)
                 syncForegroundService()
             }
         }
@@ -375,7 +390,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (candidate != null) {
             activeAttemptEndpoint = candidate.first
             activeAttemptToken = candidate.second
-            relayClient.connect(candidate.first, candidate.second)
+            relayClient.connect(candidate.first, candidate.second, _streamQualityMode.value)
             syncForegroundService()
         }
     }
@@ -401,7 +416,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val hostLabel = remoteHostName.value.ifBlank { activeAttemptEndpoint.ifBlank { "MacBook" } }
         val (title, body) = when (status) {
             ConnectionStatus.CONNECTED ->
-                "Skydive Remote 接続中" to "$hostLabel とリアルタイム音声・画面同期中"
+                "Skydive Remote 接続中" to "$hostLabel (${_streamQualityMode.value.badgeLabel})"
 
             ConnectionStatus.CONNECTING ->
                 "Skydive Remote 接続試行中" to "$hostLabel へ接続しています..."
@@ -514,11 +529,15 @@ class SkydiveSessionRepository(private val appContext: Context) {
         relayClient.sendRemoteKey(keyName)
     }
 
-    fun toggleStreamPreset() {
-        val nextMobile = !_isMobilePreset.value
-        _isMobilePreset.value = nextMobile
-        relayClient.sendPreset(if (nextMobile) "mobile" else "lan")
-        showActionFeedback(if (nextMobile) "Mobile省帯域に切替" else "LAN高画質に切替")
+    fun cycleStreamQualityMode(): StreamQualityMode {
+        val canUseH264 = (connectionStatus.value != ConnectionStatus.CONNECTED) || hostSupportsH264.value
+        val next = _streamQualityMode.value.next(hostSupportsH264 = canUseH264)
+        _streamQualityMode.value = next
+        prefs.edit().putString("stream_quality_mode", next.prefKey).apply()
+        relayClient.setDesiredQualityMode(next)
+        showActionFeedback(next.toastDescription)
+        syncForegroundService()
+        return next
     }
 
     fun toggleSpeakerMute() {

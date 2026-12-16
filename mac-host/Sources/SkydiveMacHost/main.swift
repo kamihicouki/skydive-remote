@@ -7,7 +7,7 @@ struct HostCLIOptions {
     var port: UInt16 = 8787
     var deviceName: String = "BlackHole 2ch"
     var displayIndex: Int = 0
-    var initialPreset: StreamPreset = .lan
+    var initialPreset: StreamPreset = .auto
     var token: String? = nil
     var listDevicesOnly: Bool = false
     var detectAnnotations: Bool = true
@@ -69,7 +69,7 @@ struct HostCLIOptions {
 
     static func printUsage() {
         print("""
-        Skydive Remote Mac Host (Menu Bar + LAN / Tailscale Ready)
+        Skydive Remote Mac Host (Adaptive Streaming + H.264 + IMA-ADPCM + Menu Bar)
 
         使い方:
           swift run skydive-mac-host [オプション]
@@ -78,7 +78,7 @@ struct HostCLIOptions {
           --port, -p <PORT>          待受WebSocketポート (既定: 8787)
           --device, -d <NAME>        PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
           --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 0)
-          --preset <lan|mobile>      初期配信プリセット (既定: lan)
+          --preset <auto|lan|mobile> 初期配信プリセット (既定: auto)
           --token <SECRET>           接続ハンドシェイク認証トークン (映像/音声/操作すべて保護)
           --no-menubar, --headless   macOS メニューバー常駐アイコンを無効化 (CLIのみ)
           --no-annotation-detect     オーバーレイ注釈検出を無効化
@@ -186,8 +186,20 @@ func gracefulShutdown() {
     }
 }
 
+capturer.activeCodecNeeds = { [weak server] in
+    server?.activeCodecDemands() ?? (false, false, false)
+}
+
 capturer.onVideoFrame = { [weak server] jpeg, cx, cy in
     server?.broadcastVideoFrame(jpegData: jpeg, cursorX: cx, cursorY: cy)
+}
+
+capturer.onH264Frame = { [weak server] annexB, isKeyframe, cx, cy in
+    server?.broadcastH264Frame(annexBData: annexB, isKeyframe: isKeyframe, cursorX: cx, cursorY: cy)
+}
+
+capturer.onCursorOnlyFrame = { [weak server] cx, cy in
+    server?.broadcastCursorOnly(cursorX: cx, cursorY: cy)
 }
 
 capturer.onAudioChunk = { [weak server] pcm in
@@ -254,6 +266,18 @@ server.onPresetRequested = { [weak capturer] preset in
     activePresetName = preset.name
     capturer?.updatePreset(preset)
     refreshMenuBarStatus()
+}
+
+server.onKeyframeRequested = { [weak capturer] in
+    capturer?.requestKeyframe()
+}
+
+server.onClientRttReported = { [weak capturer] rttMs in
+    capturer?.recordClientRtt(ms: rttMs)
+}
+
+server.onBackpressureDrop = { [weak capturer] in
+    capturer?.recordBackpressureDrop()
 }
 
 server.onClientCountChanged = { count in

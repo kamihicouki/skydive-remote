@@ -5,35 +5,78 @@ import CoreVideo
 import CoreImage
 import CoreGraphics
 import ImageIO
+import SkydiveAnnotationCore
 
 struct StreamPreset: Equatable {
     let name: String
     let maxWidth: Int
     let fps: Int
     let jpegQuality: CGFloat
+    let h264BitrateBps: Int
+    let isAdaptive: Bool
 
-    static let lan = StreamPreset(name: "lan", maxWidth: 1280, fps: 22, jpegQuality: 0.66)
-    static let mobile = StreamPreset(name: "mobile", maxWidth: 960, fps: 12, jpegQuality: 0.50)
+    static let lan = StreamPreset(
+        name: "lan",
+        maxWidth: 1280,
+        fps: 22,
+        jpegQuality: 0.66,
+        h264BitrateBps: 2_200_000,
+        isAdaptive: false
+    )
+    static let mobile = StreamPreset(
+        name: "mobile",
+        maxWidth: 960,
+        fps: 12,
+        jpegQuality: 0.50,
+        h264BitrateBps: 1_000_000,
+        isAdaptive: false
+    )
+    static let auto = StreamPreset.fromTier(.lan, modeName: "auto", isAdaptive: true)
+
+    static func fromTier(_ tier: AdaptiveQualityTier, modeName: String = "auto", isAdaptive: Bool = true) -> StreamPreset {
+        StreamPreset(
+            name: modeName,
+            maxWidth: tier.maxWidth,
+            fps: tier.fps,
+            jpegQuality: CGFloat(tier.jpegQuality),
+            h264BitrateBps: tier.h264BitrateBps,
+            isAdaptive: isAdaptive
+        )
+    }
 
     static func from(mode: String) -> StreamPreset {
-        mode.lowercased() == "mobile" ? .mobile : .lan
+        switch mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "mobile":
+            return .mobile
+        case "auto":
+            return .auto
+        default:
+            return .lan
+        }
     }
 }
 
-/// Captures both the live MacBook display (GPU-scaled JPEG + cursor coordinates)
-/// and internal macOS system audio (24 kHz mono Int16 PCM, excluding own process)
-/// via ScreenCaptureKit so Skydive's voice never loops back into BlackHole 2ch.
+/// Captures both the live MacBook display (GPU-scaled JPEG / Hardware H.264 + cursor coordinates)
+/// and internal macOS system audio (24 kHz mono Int16 PCM, excluding own process) via ScreenCaptureKit.
 ///
-/// Automatically recovers and restarts capture when macOS stops SCStream due to
-/// display sleep/wake, lock screen transitions, or resolution changes.
+/// Includes:
+/// - `FrameChangeDetector`: skips redundant encoding on static screens and sends 5-byte cursor-only updates (`0x05`)
+/// - `AdaptiveStreamController`: dynamically scales resolution, FPS, and bitrate from RTT & backpressure telemetry
+/// - `H264HardwareEncoder`: low-latency `VideoToolbox` Annex-B hardware video streaming (`0x06`)
+/// - Automatic `SCStream` recovery across display sleep/wake and resolution changes
 final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideoFrame: ((_ jpegData: Data, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
+    var onCursorOnlyFrame: ((_ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
+    var onH264Frame: ((_ annexBData: Data, _ isKeyframe: Bool, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
     var onAudioChunk: ((_ pcm24kMonoInt16LE: Data) -> Void)?
     var onDisplayRecovered: ((SCDisplay) -> Void)?
 
+    /// Queries active client codec demands so we avoid running JPEG or H.264 encoders when no client needs them.
+    var activeCodecNeeds: () -> (hasClients: Bool, needsJpeg: Bool, needsH264: Bool) = { (true, true, false) }
+
     private var stream: SCStream?
     private(set) var activeDisplay: SCDisplay?
-    private var currentPreset: StreamPreset = .lan
+    private var currentPreset: StreamPreset = .auto
     private var requestedDisplayIndex: Int = 0
     private var isManuallyStopped: Bool = false
     private var recoveryTask: Task<Void, Never>?
@@ -43,16 +86,38 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
+    private let frameChangeDetector = FrameChangeDetector()
+    private let adaptiveController = AdaptiveStreamController()
+    private let h264Encoder = H264HardwareEncoder()
+
     private let frameLock = NSLock()
     private var isEncodingFrame = false
+    private var forceNextFullFrame = true
+
+    override init() {
+        super.init()
+        h264Encoder.onEncodedFrame = { [weak self] annexB, isKeyframe, cx, cy in
+            self?.onH264Frame?(annexB, isKeyframe, cx, cy)
+        }
+        adaptiveController.onTierChanged = { [weak self] newTier in
+            guard let self = self, self.currentPreset.isAdaptive else { return }
+            let updatedPreset = StreamPreset.fromTier(newTier, modeName: "auto", isAdaptive: true)
+            print("[Adaptive] 回線状況に応じて配信品質を自動調整: \(newTier.name) (\(newTier.maxWidth)px @ \(newTier.fps)fps)")
+            self.applyStreamPresetInternal(updatedPreset)
+        }
+    }
 
     @discardableResult
-    func start(displayIndex: Int = 0, preset: StreamPreset = .lan) async throws -> SCDisplay {
+    func start(displayIndex: Int = 0, preset: StreamPreset = .auto) async throws -> SCDisplay {
         isManuallyStopped = false
         recoveryTask?.cancel()
         recoveryTask = nil
         requestedDisplayIndex = displayIndex
         currentPreset = preset
+        adaptiveController.reset()
+        frameChangeDetector.reset()
+        h264Encoder.updateBitrate(preset.h264BitrateBps)
+        requestKeyframe()
 
         return try await startCaptureInternal(displayIndex: displayIndex, preset: preset)
     }
@@ -87,9 +152,45 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return display
     }
 
+    func requestKeyframe() {
+        frameLock.lock()
+        forceNextFullFrame = true
+        frameLock.unlock()
+        h264Encoder.requestKeyframe()
+    }
+
+    func recordClientRtt(ms: Int) {
+        guard ms > 0 else { return }
+        videoQueue.async { [weak self] in
+            guard let self = self, self.currentPreset.isAdaptive else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.adaptiveController.recordRtt(ms: ms, at: now)
+        }
+    }
+
+    func recordBackpressureDrop() {
+        videoQueue.async { [weak self] in
+            guard let self = self, self.currentPreset.isAdaptive else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.adaptiveController.recordBackpressureDrop(at: now)
+        }
+    }
+
     func updatePreset(_ preset: StreamPreset) {
-        guard preset != currentPreset else { return }
+        if preset.isAdaptive {
+            let tierPreset = StreamPreset.fromTier(adaptiveController.currentTier, modeName: "auto", isAdaptive: true)
+            guard tierPreset != currentPreset || !currentPreset.isAdaptive else { return }
+            applyStreamPresetInternal(tierPreset)
+        } else {
+            guard preset != currentPreset || currentPreset.isAdaptive else { return }
+            applyStreamPresetInternal(preset)
+        }
+    }
+
+    private func applyStreamPresetInternal(_ preset: StreamPreset) {
         currentPreset = preset
+        h264Encoder.updateBitrate(preset.h264BitrateBps)
+        requestKeyframe()
         guard let stream = stream, let display = activeDisplay else { return }
         let config = makeStreamConfiguration(for: display, preset: preset)
         Task {
@@ -107,6 +208,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         isManuallyStopped = true
         recoveryTask?.cancel()
         recoveryTask = nil
+        h264Encoder.invalidate()
         if let stream = stream {
             try? await stream.stopCapture()
             self.stream = nil
@@ -119,7 +221,6 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let srcH = max(display.height, 1)
         let targetW = min(preset.maxWidth, srcW)
         let aspect = Double(srcH) / Double(srcW)
-        // Align width/height to even numbers for hardware scaler
         let evenW = (targetW / 2) * 2
         let evenH = max((Int(Double(evenW) * aspect) / 2) * 2, 2)
 
@@ -130,7 +231,6 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         config.showsCursor = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
-        // System audio capture excluding this relay daemon process
         config.capturesAudio = true
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 24000
@@ -144,6 +244,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         print("[Capture] ストリーム停止検知: \(error.localizedDescription)")
         guard !isManuallyStopped else { return }
         self.stream = nil
+        h264Encoder.invalidate()
         scheduleStreamRecovery()
     }
 
@@ -169,6 +270,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         displayIndex: targetIndex,
                         preset: self.currentPreset.name.isEmpty ? targetPreset : self.currentPreset
                     )
+                    self.requestKeyframe()
                     print("[Capture] ストリーム自動復旧に成功しました。")
                     self.onDisplayRecovered?(recoveredDisplay)
                     return
@@ -199,6 +301,9 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func handleScreenSample(_ sampleBuffer: CMSampleBuffer) {
+        let demands = activeCodecNeeds()
+        guard demands.hasClients else { return }
+
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachment = attachments.first,
               let rawStatus = attachment[.status] as? Int,
@@ -214,6 +319,8 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         isEncodingFrame = true
+        let forceKeyframe = forceNextFullFrame
+        forceNextFullFrame = false
         frameLock.unlock()
         defer {
             frameLock.lock()
@@ -221,18 +328,68 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             frameLock.unlock()
         }
 
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        guard let jpegData = ciContext.jpegRepresentation(
-            of: ciImage,
-            colorSpace: colorSpace,
-            options: [qualityKey: currentPreset.jpegQuality]
-        ) else {
-            return
+        let (normX, normY) = normalizedCursorCoordinates()
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // Fast 32x20 luma grid evaluation BEFORE running expensive JPEG or H.264 encode
+        var decision: FrameDecision = .encodeFullFrame
+        if CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess {
+            if let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                let width = CVPixelBufferGetWidth(pixelBuffer)
+                let height = CVPixelBufferGetHeight(pixelBuffer)
+                let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                let lumaGrid = FrameChangeDetector.extractLumaGrid(
+                    bgraBaseAddress: baseAddr,
+                    width: width,
+                    height: height,
+                    bytesPerRow: bpr
+                )
+                decision = frameChangeDetector.evaluate(
+                    lumaGrid: lumaGrid,
+                    cursorX: normX,
+                    cursorY: normY,
+                    timestamp: now,
+                    forceKeyframe: forceKeyframe
+                )
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
         }
 
-        let (normX, normY) = normalizedCursorCoordinates()
-        onVideoFrame?(jpegData, normX, normY)
+        switch decision {
+        case .skipCompletely:
+            return
+
+        case .sendCursorOnly:
+            onCursorOnlyFrame?(normX, normY)
+            return
+
+        case .encodeFullFrame:
+            break
+        }
+
+        if demands.needsH264 {
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let dur = CMSampleBufferGetDuration(sampleBuffer)
+            h264Encoder.encode(
+                pixelBuffer: pixelBuffer,
+                presentationTimeStamp: pts.isValid ? pts : nil,
+                duration: dur,
+                cursorX: normX,
+                cursorY: normY
+            )
+        }
+
+        if demands.needsJpeg {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            if let jpegData = ciContext.jpegRepresentation(
+                of: ciImage,
+                colorSpace: colorSpace,
+                options: [qualityKey: currentPreset.jpegQuality]
+            ) {
+                onVideoFrame?(jpegData, normX, normY)
+            }
+        }
     }
 
     private func normalizedCursorCoordinates() -> (UInt16, UInt16) {
@@ -250,6 +407,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func handleAudioSample(_ sampleBuffer: CMSampleBuffer) {
+        guard activeCodecNeeds().hasClients else { return }
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
               let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
