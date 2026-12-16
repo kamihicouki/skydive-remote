@@ -1,6 +1,5 @@
 package jp.solutus.skydiveremote.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -218,7 +217,7 @@ internal fun ConnectionSettingsOverlay(
         }
 
         // 4. Optional Profile Save Row
-        AnimatedVisibility(visible = showSaveNameRow) {
+        androidx.compose.animation.AnimatedVisibility(visible = showSaveNameRow) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -259,7 +258,7 @@ internal fun ConnectionSettingsOverlay(
         }
 
         // 5. Optional Token Input Row
-        AnimatedVisibility(visible = showTokenField || tokenText.isNotEmpty()) {
+        androidx.compose.animation.AnimatedVisibility(visible = showTokenField || tokenText.isNotEmpty()) {
             OutlinedTextField(
                 value = tokenText,
                 onValueChange = onTokenChange,

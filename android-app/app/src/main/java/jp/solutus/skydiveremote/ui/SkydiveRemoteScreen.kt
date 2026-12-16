@@ -2,7 +2,6 @@ package jp.solutus.skydiveremote.ui
 
 import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -203,7 +202,7 @@ fun SkydiveRemoteScreen(
                     onRemoteScroll = viewModel::sendRemoteScroll
                 )
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = actionToast != null && !showConnectionSheet,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -222,7 +221,7 @@ fun SkydiveRemoteScreen(
                     }
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showConnectionSheet,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
