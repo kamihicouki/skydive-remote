@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import jp.solutus.skydiveremote.network.ConnectionStatus
+import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import kotlinx.coroutines.delay
 
@@ -94,7 +95,7 @@ fun SkydiveRemoteScreen(
     val isPttHeld by viewModel.isPttHeld.collectAsState()
     val followMode by viewModel.followMode.collectAsState()
     val isRemoteTouchEnabled by viewModel.isRemoteTouchEnabled.collectAsState()
-    val isMobilePreset by viewModel.isMobilePreset.collectAsState()
+    val streamQualityMode by viewModel.streamQualityMode.collectAsState()
     val isSpeakerMuted by viewModel.isSpeakerMuted.collectAsState()
     val actionToast by viewModel.actionToast.collectAsState()
 
@@ -146,9 +147,6 @@ fun SkydiveRemoteScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // ============================================================
-        // TOP STATUS BAR (Outside Display Viewport so Mac menu bar is NEVER covered)
-        // ============================================================
         TopStatusHeader(
             status = status,
             statusMessage = statusMessage,
@@ -157,7 +155,7 @@ fun SkydiveRemoteScreen(
             rttMs = rttMs,
             reconnectAttempt = reconnectAttempt,
             isRemoteTouchEnabled = isRemoteTouchEnabled,
-            isMobilePreset = isMobilePreset,
+            streamQualityMode = streamQualityMode,
             isSpeakerMuted = isSpeakerMuted,
             onToggleConnectionSheet = { showConnectionSheet = !showConnectionSheet },
             onToggleRemoteTouch = {
@@ -168,9 +166,9 @@ fun SkydiveRemoteScreen(
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 showQuickTextDialog = true
             },
-            onTogglePreset = {
+            onCycleQualityMode = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                viewModel.toggleStreamPreset()
+                viewModel.cycleStreamQualityMode()
             },
             onToggleMute = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -321,12 +319,12 @@ private fun TopStatusHeader(
     rttMs: Long?,
     reconnectAttempt: Int,
     isRemoteTouchEnabled: Boolean,
-    isMobilePreset: Boolean,
+    streamQualityMode: StreamQualityMode,
     isSpeakerMuted: Boolean,
     onToggleConnectionSheet: () -> Unit,
     onToggleRemoteTouch: () -> Unit,
     onOpenQuickText: () -> Unit,
-    onTogglePreset: () -> Unit,
+    onCycleQualityMode: () -> Unit,
     onToggleMute: () -> Unit
 ) {
     Row(
@@ -422,14 +420,20 @@ private fun TopStatusHeader(
                 }
             }
 
+            val badgeColor = when (streamQualityMode) {
+                StreamQualityMode.AUTO_ADAPTIVE -> ActiveGreen
+                StreamQualityMode.H264_HARDWARE -> Color(0xFFA78BFA)
+                StreamQualityMode.LAN_HIGH -> AccentBlue
+                StreamQualityMode.MOBILE_SAVER -> Color(0xFFFBBF24)
+            }
             Surface(
                 color = PanelDark,
                 shape = RoundedCornerShape(50),
-                modifier = Modifier.clickable(onClick = onTogglePreset)
+                modifier = Modifier.clickable(onClick = onCycleQualityMode)
             ) {
                 Text(
-                    text = if (isMobilePreset) "Mobile省帯域" else "LAN高画質",
-                    color = if (isMobilePreset) Color(0xFFFBBF24) else AccentBlue,
+                    text = streamQualityMode.badgeLabel,
+                    color = badgeColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)

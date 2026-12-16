@@ -7,6 +7,7 @@ import jp.solutus.skydiveremote.network.ConnectionProfile
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +22,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val annotationState: StateFlow<AnnotationState> = repository.annotationState
     val hostSupportsAnnotations: StateFlow<Boolean> = repository.hostSupportsAnnotations
     val hostSupportsRemoteInput: StateFlow<Boolean> = repository.hostSupportsRemoteInput
+    val hostSupportsH264: StateFlow<Boolean> = repository.hostSupportsH264
+    val hostSupportsAdpcmAudio: StateFlow<Boolean> = repository.hostSupportsAdpcmAudio
     val fps: StateFlow<Int> = repository.fps
     val rttMs: StateFlow<Long?> = repository.rttMs
     val micLevel: StateFlow<Float> = repository.micLevel
@@ -33,7 +36,7 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
     val followMode: StateFlow<FollowMode> = repository.followMode
     val isRemoteTouchEnabled: StateFlow<Boolean> = repository.isRemoteTouchEnabled
-    val isMobilePreset: StateFlow<Boolean> = repository.isMobilePreset
+    val streamQualityMode: StateFlow<StreamQualityMode> = repository.streamQualityMode
     val isSpeakerMuted: StateFlow<Boolean> = repository.isSpeakerMuted
     val actionToast: StateFlow<String?> = repository.actionToast
 
@@ -59,7 +62,7 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun sendRemoteText(text: String, submitReturn: Boolean) =
         repository.sendRemoteText(text, submitReturn)
     fun sendRemoteKey(keyName: String) = repository.sendRemoteKey(keyName)
-    fun toggleStreamPreset() = repository.toggleStreamPreset()
+    fun cycleStreamQualityMode() { repository.cycleStreamQualityMode() }
     fun toggleSpeakerMute() = repository.toggleSpeakerMute()
     fun triggerToggleSkydive() { repository.triggerToggleSkydive() }
     fun triggerEmergencyStop() { repository.triggerEmergencyStop() }

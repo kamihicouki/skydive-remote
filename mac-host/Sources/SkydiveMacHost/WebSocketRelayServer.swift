@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import SkydiveAnnotationCore
 
 /// Remote pointer, scroll, text, and key actions dispatched over JSON text frames (`"type": "input"`).
 enum RemoteInputCommand {
@@ -14,24 +15,22 @@ enum RemoteInputCommand {
 ///
 /// Binary wire protocol:
 /// - `0x01` (Mac -> Android): `[0x01][cursorX_u16_be][cursorY_u16_be][jpeg_bytes...]`
-/// - `0x02` (Mac -> Android): `[0x02][pcm_s16le_24khz_mono...]`
-/// - `0x03` (Android -> Mac): `[0x03][pcm_s16le_24khz_mono...]` (Push-to-Talk active voice)
+/// - `0x02` (Mac -> Android): `[0x02][pcm_s16le_24khz_mono...]` (Legacy raw PCM system audio)
+/// - `0x03` (Android -> Mac): `[0x03][pcm_s16le_24khz_mono...]` (Legacy raw PCM PTT voice)
 /// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer immediately)
-///
-/// Text wire protocol (UTF-8 JSON):
-/// - `{"type":"hello","host":"...","audioSampleRate":24000,"authRequired":false,"capabilities":["annotation_v1","auth_v1","remote_input_v1"]}`
-/// - `{"type":"auth","token":"..."}` -> replies `{"type":"auth_ok"}` or `{"type":"auth_error","message":"..."}`
-/// - `{"type":"annotation","active":true|false,"x":0.5,"y":0.5,"w":0.1,"h":0.1,"source":"overlay_pixels"}`
-/// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}`
-/// - `{"type":"input","action":"click"|"move"|"scroll"|"text"|"key", ...}`
-/// - `{"type":"preset","mode":"lan"|"mobile"}`
-/// - `{"type":"ping","ts":123456789}` -> replies `{"type":"pong","ts":123456789}`
+/// - `0x05` (Mac -> Android): `[0x05][cursorX_u16_be][cursorY_u16_be]` (Static-screen 5-byte cursor update)
+/// - `0x06` (Mac -> Android): `[0x06][flags_u8][cursorX_u16_be][cursorY_u16_be][h264_annexB...]`
+/// - `0x07` (Mac -> Android): `[0x07][ima_adpcm_4byte_header][packed_nibbles...]` (4:1 compressed system audio)
+/// - `0x08` (Android -> Mac): `[0x08][ima_adpcm_4byte_header][packed_nibbles...]` (4:1 compressed PTT voice)
 final class WebSocketRelayServer {
     private final class ClientSession {
         let id = UUID()
         let connection: NWConnection
         var isSendingVideo: Bool = false
         var isAuthenticated: Bool
+        var supportsCursorOnly: Bool = false
+        var prefersH264: Bool = false
+        var prefersAdpcmAudio: Bool = false
 
         init(connection: NWConnection, initiallyAuthenticated: Bool) {
             self.connection = connection
@@ -44,6 +43,9 @@ final class WebSocketRelayServer {
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
     var onRemoteInputRequested: ((RemoteInputCommand) -> Void)?
     var onPresetRequested: ((StreamPreset) -> Void)?
+    var onKeyframeRequested: (() -> Void)?
+    var onClientRttReported: ((Int) -> Void)?
+    var onBackpressureDrop: (() -> Void)?
     var onClientCountChanged: ((Int) -> Void)?
 
     private var listener: NWListener?
@@ -53,6 +55,10 @@ final class WebSocketRelayServer {
     private let authToken: String?
     private let annotationDetectionEnabled: Bool
     private var latestActiveAnnotationPayload: [String: Any]?
+
+    private let audioCodecLock = NSLock()
+    private let systemAdpcmEncoder = ImaAdpcmCodec.Encoder()
+    private let pttAdpcmDecoder = ImaAdpcmCodec.Decoder()
 
     private var requiresAuth: Bool {
         if let token = authToken, !token.isEmpty {
@@ -70,6 +76,24 @@ final class WebSocketRelayServer {
     init(authToken: String? = nil, annotationDetectionEnabled: Bool = true) {
         self.authToken = authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.annotationDetectionEnabled = annotationDetectionEnabled
+    }
+
+    /// Reports current authenticated client codec preferences so capturer only runs needed encoders.
+    func activeCodecDemands() -> (hasClients: Bool, needsJpeg: Bool, needsH264: Bool) {
+        clientsLock.lock()
+        defer { clientsLock.unlock() }
+        var hasClients = false
+        var needsJpeg = false
+        var needsH264 = false
+        for session in clients.values where session.isAuthenticated {
+            hasClients = true
+            if session.prefersH264 {
+                needsH264 = true
+            } else {
+                needsJpeg = true
+            }
+        }
+        return (hasClients, needsJpeg, needsH264)
     }
 
     func start(port: UInt16) throws {
@@ -132,8 +156,8 @@ final class WebSocketRelayServer {
     // MARK: - Broadcasting
 
     func broadcastVideoFrame(jpegData: Data, cursorX: UInt16, cursorY: UInt16) {
-        let activeSessions = authenticatedSessions()
-        guard !activeSessions.isEmpty else { return }
+        let jpegSessions = authenticatedSessions().filter { !$0.prefersH264 }
+        guard !jpegSessions.isEmpty else { return }
 
         var packet = Data(capacity: 5 + jpegData.count)
         packet.append(0x01)
@@ -143,9 +167,50 @@ final class WebSocketRelayServer {
         packet.append(UInt8(cursorY & 0xFF))
         packet.append(jpegData)
 
-        for session in activeSessions {
-            serverQueue.async {
-                guard !session.isSendingVideo else { return }
+        sendBinaryVideoPacket(packet, to: jpegSessions, requestKeyframeOnDrop: false)
+    }
+
+    func broadcastH264Frame(annexBData: Data, isKeyframe: Bool, cursorX: UInt16, cursorY: UInt16) {
+        let h264Sessions = authenticatedSessions().filter { $0.prefersH264 }
+        guard !h264Sessions.isEmpty else { return }
+
+        let packet = H264HardwareEncoder.makeWirePacket(
+            annexBData: annexBData,
+            isKeyframe: isKeyframe,
+            cursorX: cursorX,
+            cursorY: cursorY
+        )
+        sendBinaryVideoPacket(packet, to: h264Sessions, requestKeyframeOnDrop: true)
+    }
+
+    func broadcastCursorOnly(cursorX: UInt16, cursorY: UInt16) {
+        let cursorSessions = authenticatedSessions().filter { $0.supportsCursorOnly }
+        guard !cursorSessions.isEmpty else { return }
+
+        let packet = FrameChangeDetector.makeCursorOnlyPacket(cursorX: cursorX, cursorY: cursorY)
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "cursor", metadata: [meta])
+        for session in cursorSessions {
+            session.connection.send(
+                content: packet,
+                contentContext: context,
+                isComplete: true,
+                completion: .idempotent
+            )
+        }
+    }
+
+    private func sendBinaryVideoPacket(_ packet: Data, to sessions: [ClientSession], requestKeyframeOnDrop: Bool) {
+        for session in sessions {
+            serverQueue.async { [weak self] in
+                if session.isSendingVideo {
+                    self?.onBackpressureDrop?()
+                    if requestKeyframeOnDrop {
+                        // Dropped P-frame invalidates reference chain; schedule immediate IDR recovery
+                        self?.onKeyframeRequested?()
+                    }
+                    return
+                }
                 session.isSendingVideo = true
                 let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
                 let context = NWConnection.ContentContext(identifier: "video", metadata: [meta])
@@ -165,20 +230,44 @@ final class WebSocketRelayServer {
         let activeSessions = authenticatedSessions()
         guard !activeSessions.isEmpty else { return }
 
-        var packet = Data(capacity: 1 + pcmData.count)
-        packet.append(0x02)
-        packet.append(pcmData)
+        let adpcmSessions = activeSessions.filter { $0.prefersAdpcmAudio }
+        let rawSessions = activeSessions.filter { !$0.prefersAdpcmAudio }
 
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let context = NWConnection.ContentContext(identifier: "audio", metadata: [meta])
 
-        for session in activeSessions {
-            session.connection.send(
-                content: packet,
-                contentContext: context,
-                isComplete: true,
-                completion: .idempotent
+        if !adpcmSessions.isEmpty {
+            audioCodecLock.lock()
+            let adpcmPacket = systemAdpcmEncoder.encodeToWirePacket(
+                pcmS16LE: pcmData,
+                packetType: ImaAdpcmCodec.systemAudioPacketType
             )
+            audioCodecLock.unlock()
+
+            if !adpcmPacket.isEmpty {
+                for session in adpcmSessions {
+                    session.connection.send(
+                        content: adpcmPacket,
+                        contentContext: context,
+                        isComplete: true,
+                        completion: .idempotent
+                    )
+                }
+            }
+        }
+
+        if !rawSessions.isEmpty {
+            var rawPacket = Data(capacity: 1 + pcmData.count)
+            rawPacket.append(0x02)
+            rawPacket.append(pcmData)
+            for session in rawSessions {
+                session.connection.send(
+                    content: rawPacket,
+                    contentContext: context,
+                    isComplete: true,
+                    completion: .idempotent
+                )
+            }
         }
     }
 
@@ -222,6 +311,7 @@ final class WebSocketRelayServer {
                 print("[Server] Android クライアント接続: \(connection.endpoint)")
                 self?.sendHello(to: session)
                 if session.isAuthenticated {
+                    self?.onKeyframeRequested?()
                     self?.notifyAuthenticatedClientCount()
                 }
                 self?.receiveNext(from: session)
@@ -256,7 +346,14 @@ final class WebSocketRelayServer {
     }
 
     private func sendHello(to session: ClientSession) {
-        var capabilities: [String] = ["auth_v1", "remote_input_v1"]
+        var capabilities: [String] = [
+            "auth_v1",
+            "remote_input_v1",
+            "cursor_only_v1",
+            "adaptive_v1",
+            "adpcm_audio_v1",
+            "h264_v1"
+        ]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
         }
@@ -350,8 +447,24 @@ final class WebSocketRelayServer {
                 let pcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
                 onPttAudioPacket?(pcmPayload)
             }
+
+        case ImaAdpcmCodec.pttAudioPacketType: // 0x08
+            if data.count > 1 + ImaAdpcmCodec.blockHeaderSize {
+                let adpcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
+                audioCodecLock.lock()
+                let decodedPcm = pttAdpcmDecoder.decodeToPcmS16LE(adpcmPayload: adpcmPayload)
+                audioCodecLock.unlock()
+                if !decodedPcm.isEmpty {
+                    onPttAudioPacket?(decodedPcm)
+                }
+            }
+
         case 0x04:
+            audioCodecLock.lock()
+            pttAdpcmDecoder.reset()
+            audioCodecLock.unlock()
             onPttReleased?()
+
         default:
             break
         }
@@ -364,8 +477,11 @@ final class WebSocketRelayServer {
         }
 
         if type == "ping" {
-            let ts = json["ts"] as? Int64 ?? 0
+            let ts = (json["ts"] as? NSNumber)?.int64Value ?? 0
             sendJSON(["type": "pong", "ts": ts], to: session)
+            if session.isAuthenticated, let rtt = (json["rtt"] as? NSNumber)?.intValue, rtt > 0 {
+                onClientRttReported?(rtt)
+            }
             return
         }
 
@@ -377,6 +493,7 @@ final class WebSocketRelayServer {
                     session.isAuthenticated = true
                     sendJSON(["type": "auth_ok"], to: session)
                     if !wasAuthenticated {
+                        onKeyframeRequested?()
                         sendLatestActiveAnnotationIfPresent(to: session)
                         notifyAuthenticatedClientCount()
                         print("[Server] クライアント認証成功: \(session.connection.endpoint)")
@@ -395,6 +512,7 @@ final class WebSocketRelayServer {
             let inlineToken = (json["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if inlineToken == requiredToken {
                 session.isAuthenticated = true
+                onKeyframeRequested?()
                 sendLatestActiveAnnotationIfPresent(to: session)
                 notifyAuthenticatedClientCount()
             } else {
@@ -418,9 +536,34 @@ final class WebSocketRelayServer {
                 onPresetRequested?(StreamPreset.from(mode: mode))
             }
 
+        case "stream_config":
+            applyClientStreamConfig(json, to: session)
+
+        case "request_keyframe":
+            onKeyframeRequested?()
+
         default:
             break
         }
+    }
+
+    private func applyClientStreamConfig(_ json: [String: Any], to session: ClientSession) {
+        clientsLock.lock()
+        if let cursorOnly = json["cursorOnly"] as? Bool {
+            session.supportsCursorOnly = cursorOnly
+        }
+        if let adpcm = json["adpcmAudio"] as? Bool {
+            session.prefersAdpcmAudio = adpcm
+        }
+        if let codec = (json["videoCodec"] as? String)?.lowercased() {
+            session.prefersH264 = (codec == "h264")
+        }
+        clientsLock.unlock()
+
+        if let mode = json["preset"] as? String {
+            onPresetRequested?(StreamPreset.from(mode: mode))
+        }
+        onKeyframeRequested?()
     }
 
     private func handleRemoteInputJSON(_ json: [String: Any]) {

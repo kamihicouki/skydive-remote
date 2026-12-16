@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import jp.solutus.skydiveremote.audio.ImaAdpcmCodec
 import jp.solutus.skydiveremote.tracking.AnnotationState
+import jp.solutus.skydiveremote.video.H264VideoDecoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +30,7 @@ import org.json.JSONObject
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
 data class DisplayFrame(
@@ -74,8 +77,16 @@ class SkydiveRelayClient(
         val cursorY: Float
     )
 
+    private data class RawH264Packet(
+        val bytes: ByteArray,
+        val isKeyframe: Boolean,
+        val cursorX: Float,
+        val cursorY: Float
+    )
+
     var onConnected: (() -> Unit)? = null
     var onDisconnected: ((DisconnectReason) -> Unit)? = null
+    var onH264HardwareFallback: (() -> Unit)? = null
 
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val okHttpClient = OkHttpClient.Builder()
@@ -89,9 +100,22 @@ class SkydiveRelayClient(
     private var webSocket: WebSocket? = null
     private var pingJob: Job? = null
     private var authToken: String = ""
+    @Volatile
+    private var desiredQualityMode: StreamQualityMode = StreamQualityMode.AUTO_ADAPTIVE
 
-    // Conflated channel guarantees stale frames are dropped immediately if decoder falls behind
+    private val adpcmEncodeLock = Any()
+    private val adpcmDecodeLock = Any()
+    private val pttAdpcmEncoder = ImaAdpcmCodec.Encoder()
+    private val systemAdpcmDecoder = ImaAdpcmCodec.Decoder()
+    private val h264Decoder = H264VideoDecoder(outputConfig = Bitmap.Config.RGB_565) {
+        onH264HardwareFallback?.invoke()
+    }
+
+    // Conflated channel for independent JPEG frames
     private val videoDecodeChannel = Channel<RawVideoPacket>(Channel.CONFLATED)
+    // Ordered bounded queue for H.264 inter-frame P-frames with explicit overflow IDR recovery
+    private val h264DecodeChannel = Channel<RawH264Packet>(capacity = 32)
+    private val queuedH264Frames = AtomicInteger(0)
 
     private val _status = MutableStateFlow(ConnectionStatus.DISCONNECTED)
     val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -117,6 +141,12 @@ class SkydiveRelayClient(
     private val _hostSupportsRemoteInput = MutableStateFlow(false)
     val hostSupportsRemoteInput: StateFlow<Boolean> = _hostSupportsRemoteInput.asStateFlow()
 
+    private val _hostSupportsAdpcmAudio = MutableStateFlow(false)
+    val hostSupportsAdpcmAudio: StateFlow<Boolean> = _hostSupportsAdpcmAudio.asStateFlow()
+
+    private val _hostSupportsH264 = MutableStateFlow(false)
+    val hostSupportsH264: StateFlow<Boolean> = _hostSupportsH264.asStateFlow()
+
     private val _fps = MutableStateFlow(0)
     val fps: StateFlow<Int> = _fps.asStateFlow()
 
@@ -138,24 +168,53 @@ class SkydiveRelayClient(
                     packet.bytes.size - 5,
                     bitmapOptions
                 ) ?: continue
-
-                val now = System.currentTimeMillis()
-                _displayFrame.value = DisplayFrame(
-                    bitmap = bmp.asImageBitmap(),
-                    androidBitmap = bmp,
-                    cursorX = packet.cursorX,
-                    cursorY = packet.cursorY,
-                    timestampMs = now
-                )
-
-                fpsFrameCounter++
-                val elapsed = now - fpsWindowStartMs
-                if (elapsed >= 1000L) {
-                    _fps.value = ((fpsFrameCounter * 1000L) / elapsed).toInt()
-                    fpsFrameCounter = 0
-                    fpsWindowStartMs = now
-                }
+                publishDecodedBitmap(bmp, packet.cursorX, packet.cursorY)
             }
+        }
+
+        clientScope.launch {
+            for (packet in h264DecodeChannel) {
+                queuedH264Frames.decrementAndGet()
+                val bmp = h264Decoder.decodeFrame(
+                    annexBData = packet.bytes,
+                    offset = 6,
+                    length = packet.bytes.size - 6,
+                    isKeyframe = packet.isKeyframe
+                ) ?: continue
+                publishDecodedBitmap(bmp, packet.cursorX, packet.cursorY)
+            }
+        }
+    }
+
+    private fun publishDecodedBitmap(bmp: Bitmap, cursorX: Float, cursorY: Float) {
+        val now = System.currentTimeMillis()
+        _displayFrame.value = DisplayFrame(
+            bitmap = bmp.asImageBitmap(),
+            androidBitmap = bmp,
+            cursorX = cursorX,
+            cursorY = cursorY,
+            timestampMs = now
+        )
+        recordRenderedFrameTick(now)
+    }
+
+    private fun recordRenderedFrameTick(now: Long) {
+        fpsFrameCounter++
+        val elapsed = now - fpsWindowStartMs
+        if (elapsed >= 1000L) {
+            _fps.value = ((fpsFrameCounter * 1000L) / elapsed).toInt()
+            fpsFrameCounter = 0
+            fpsWindowStartMs = now
+        }
+    }
+
+    fun setDesiredQualityMode(mode: StreamQualityMode) {
+        desiredQualityMode = mode
+        if (!mode.useH264) {
+            h264Decoder.reset()
+        }
+        if (_status.value == ConnectionStatus.CONNECTED) {
+            sendNegotiatedStreamConfig()
         }
     }
 
@@ -163,9 +222,13 @@ class SkydiveRelayClient(
         _statusMessage.value = message
     }
 
-    fun connect(endpointInput: String, token: String = "") {
+    fun connect(endpointInput: String, token: String = "", qualityMode: StreamQualityMode = desiredQualityMode) {
         closeActiveSocketQuietly()
+        desiredQualityMode = qualityMode
         authToken = token.trim()
+        synchronized(adpcmEncodeLock) { pttAdpcmEncoder.reset() }
+        synchronized(adpcmDecodeLock) { systemAdpcmDecoder.reset() }
+        h264Decoder.reset()
 
         val trimmed = endpointInput.trim()
         if (trimmed.isEmpty()) {
@@ -203,6 +266,8 @@ class SkydiveRelayClient(
                 _annotationState.value = AnnotationState.Inactive
                 _hostSupportsAnnotations.value = false
                 _hostSupportsRemoteInput.value = false
+                _hostSupportsAdpcmAudio.value = false
+                _hostSupportsH264.value = false
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
 
@@ -243,6 +308,52 @@ class SkydiveRelayClient(
                             onRemoteAudioFrame(raw, 1, raw.size - 1)
                         }
                     }
+
+                    0x05 -> {
+                        // 5-byte cursor-only update on static screen (zero bitmap decode overhead)
+                        if (raw.size >= 5) {
+                            val cxRaw = ((raw[1].toInt() and 0xFF) shl 8) or (raw[2].toInt() and 0xFF)
+                            val cyRaw = ((raw[3].toInt() and 0xFF) shl 8) or (raw[4].toInt() and 0xFF)
+                            val cur = _displayFrame.value
+                            if (cur != null) {
+                                val now = System.currentTimeMillis()
+                                _displayFrame.value = cur.copy(
+                                    cursorX = (cxRaw / 65535f).coerceIn(0f, 1f),
+                                    cursorY = (cyRaw / 65535f).coerceIn(0f, 1f),
+                                    timestampMs = now
+                                )
+                            }
+                        }
+                    }
+
+                    0x06 -> {
+                        // Hardware H.264 Annex-B packet: [0x06][flags][cx_hi][cx_lo][cy_hi][cy_lo][nalus...]
+                        if (raw.size > 6) {
+                            val isKeyframe = (raw[1].toInt() and 0x01) != 0
+                            val cxRaw = ((raw[2].toInt() and 0xFF) shl 8) or (raw[3].toInt() and 0xFF)
+                            val cyRaw = ((raw[4].toInt() and 0xFF) shl 8) or (raw[5].toInt() and 0xFF)
+                            enqueueH264Packet(
+                                RawH264Packet(
+                                    bytes = raw,
+                                    isKeyframe = isKeyframe,
+                                    cursorX = (cxRaw / 65535f).coerceIn(0f, 1f),
+                                    cursorY = (cyRaw / 65535f).coerceIn(0f, 1f)
+                                )
+                            )
+                        }
+                    }
+
+                    0x07 -> {
+                        // 4:1 IMA-ADPCM compressed 24kHz mono system audio
+                        if (raw.size > 1 + ImaAdpcmCodec.BLOCK_HEADER_SIZE) {
+                            val pcmBytes = synchronized(adpcmDecodeLock) {
+                                systemAdpcmDecoder.decodeToPcmBytes(raw, 1, raw.size - 1)
+                            }
+                            if (pcmBytes.isNotEmpty()) {
+                                onRemoteAudioFrame(pcmBytes, 0, pcmBytes.size)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -256,16 +367,22 @@ class SkydiveRelayClient(
                             val caps = json.optJSONArray("capabilities")
                             var supportsAnn = false
                             var supportsInput = false
+                            var supportsAdpcm = false
+                            var supportsH264 = false
                             if (caps != null) {
                                 for (i in 0 until caps.length()) {
                                     when (caps.optString(i)) {
                                         "annotation_v1" -> supportsAnn = true
                                         "remote_input_v1" -> supportsInput = true
+                                        "adpcm_audio_v1" -> supportsAdpcm = true
+                                        "h264_v1" -> supportsH264 = true
                                     }
                                 }
                             }
                             _hostSupportsAnnotations.value = supportsAnn
                             _hostSupportsRemoteInput.value = supportsInput
+                            _hostSupportsAdpcmAudio.value = supportsAdpcm
+                            _hostSupportsH264.value = supportsH264
 
                             val authRequired = json.optBoolean("authRequired", false)
                             if (authRequired) {
@@ -278,11 +395,14 @@ class SkydiveRelayClient(
                                     }
                                     ws.send(authMsg.toString())
                                 }
+                            } else {
+                                sendNegotiatedStreamConfig()
                             }
                         }
 
                         "auth_ok" -> {
                             _statusMessage.value = "接続済み (認証OK)"
+                            sendNegotiatedStreamConfig()
                         }
 
                         "auth_error" -> {
@@ -354,6 +474,58 @@ class SkydiveRelayClient(
         })
     }
 
+    private fun enqueueH264Packet(packet: RawH264Packet) {
+        if (queuedH264Frames.get() > 20) {
+            // Drain stale frames and request immediate IDR recovery so video latency never builds up
+            while (h264DecodeChannel.tryReceive().isSuccess) {
+                queuedH264Frames.decrementAndGet()
+            }
+            h264Decoder.reset()
+            requestRemoteKeyframe()
+            if (!packet.isKeyframe) return
+        }
+        if (h264DecodeChannel.trySend(packet).isSuccess) {
+            queuedH264Frames.incrementAndGet()
+        } else {
+            h264Decoder.reset()
+            requestRemoteKeyframe()
+        }
+    }
+
+    fun sendNegotiatedStreamConfig() {
+        val ws = webSocket ?: return
+        if (_status.value != ConnectionStatus.CONNECTED) return
+        val mode = desiredQualityMode
+        val enableH264 = mode.useH264 && _hostSupportsH264.value
+        if (enableH264) {
+            h264Decoder.reset()
+        }
+
+        if (_hostSupportsAdpcmAudio.value || _hostSupportsH264.value) {
+            val config = JSONObject().apply {
+                put("type", "stream_config")
+                put("cursorOnly", true)
+                put("adpcmAudio", _hostSupportsAdpcmAudio.value)
+                put("videoCodec", if (enableH264) "h264" else "jpeg")
+                put("preset", mode.wirePreset)
+                if (authToken.isNotEmpty()) put("token", authToken)
+            }
+            ws.send(config.toString())
+        } else {
+            // Backward compatibility for pre-v0.6 Mac hosts
+            val fallbackPreset = if (mode == StreamQualityMode.MOBILE_SAVER) "mobile" else "lan"
+            sendPreset(fallbackPreset)
+        }
+    }
+
+    fun requestRemoteKeyframe() {
+        val payload = JSONObject().apply {
+            put("type", "request_keyframe")
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        webSocket?.send(payload.toString())
+    }
+
     private fun handleAuthFailure(ws: WebSocket, message: String) {
         pingJob?.cancel()
         if (this.webSocket === ws) {
@@ -379,12 +551,15 @@ class SkydiveRelayClient(
         _annotationState.value = AnnotationState.Inactive
         _hostSupportsAnnotations.value = false
         _hostSupportsRemoteInput.value = false
+        _hostSupportsAdpcmAudio.value = false
+        _hostSupportsH264.value = false
         _fps.value = 0
         _rttMs.value = null
     }
 
     fun disconnect() {
         closeActiveSocketQuietly()
+        h264Decoder.reset()
         _lastDisconnectReason.value = DisconnectReason.USER_DISCONNECT
         _status.value = ConnectionStatus.DISCONNECTED
         _statusMessage.value = "未接続"
@@ -395,12 +570,32 @@ class SkydiveRelayClient(
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return
         if (ws.queueSize() > 65_536L) return
+
+        if (_hostSupportsAdpcmAudio.value &&
+            packetWithHeader0x03.size > 1 &&
+            packetWithHeader0x03[0] == 0x03.toByte()
+        ) {
+            val adpcmPacket = synchronized(adpcmEncodeLock) {
+                pttAdpcmEncoder.encodeToWirePacket(
+                    pcmS16LE = packetWithHeader0x03,
+                    offset = 1,
+                    lengthBytes = packetWithHeader0x03.size - 1,
+                    packetType = ImaAdpcmCodec.PACKET_TYPE_PTT_AUDIO
+                )
+            }
+            if (adpcmPacket.isNotEmpty()) {
+                ws.send(adpcmPacket.toByteString(0, adpcmPacket.size))
+                return
+            }
+        }
+
         ws.send(packetWithHeader0x03.toByteString(0, packetWithHeader0x03.size))
     }
 
     fun sendPttReleaseFlush() {
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return
+        synchronized(adpcmEncodeLock) { pttAdpcmEncoder.reset() }
         val flush = byteArrayOf(0x04)
         ws.send(flush.toByteString())
     }
@@ -479,6 +674,7 @@ class SkydiveRelayClient(
                 val ping = JSONObject().apply {
                     put("type", "ping")
                     put("ts", System.currentTimeMillis())
+                    _rttMs.value?.let { put("rtt", it) }
                 }
                 webSocket?.send(ping.toString())
                 delay(2000L)
@@ -488,7 +684,9 @@ class SkydiveRelayClient(
 
     fun destroy() {
         disconnect()
+        h264Decoder.release()
         videoDecodeChannel.close()
+        h264DecodeChannel.close()
         clientScope.cancel()
     }
 }
