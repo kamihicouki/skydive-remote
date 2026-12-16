@@ -12,13 +12,38 @@ android {
         applicationId = "jp.solutus.skydiveremote"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("../keystore/skydive-shared-debug.jks")
+            storePassword = "android"
+            keyAlias = "skydive_debug"
+            keyPassword = "android"
+        }
+
+        val releaseStorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (!releaseStorePath.isNullOrBlank() && file(releaseStorePath).exists()) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let {
+                signingConfig = it
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

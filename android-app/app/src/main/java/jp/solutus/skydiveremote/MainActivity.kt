@@ -3,6 +3,7 @@ package jp.solutus.skydiveremote
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -41,17 +42,36 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            val permissionLauncher = rememberLauncherForActivityResult(
+            val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { _ -> }
+
+            val micPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission()
             ) { granted ->
                 hasMicPermission = granted
                 viewModel.onMicPermissionResult(granted)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
 
             LaunchedEffect(Unit) {
                 viewModel.onMicPermissionResult(hasMicPermission)
                 if (!hasMicPermission) {
-                    permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
 
@@ -60,7 +80,7 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     hasMicPermission = hasMicPermission,
                     onRequestMicPermission = {
-                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 )
             }

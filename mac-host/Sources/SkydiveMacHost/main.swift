@@ -74,7 +74,7 @@ struct HostCLIOptions {
           --device, -d <NAME>        PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
           --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 0)
           --preset <lan|mobile>      初期配信プリセット (既定: lan)
-          --token <SECRET>           任意の接続トークン
+          --token <SECRET>           接続ハンドシェイク認証トークン (映像/音声/操作すべて保護)
           --no-annotation-detect     オーバーレイ注釈検出を無効化
           --strict-openai-overlays   OpenAI/ChatGPT/Skydive系プロセスのオーバーレイのみ監視
           --debug-annotations        オーバーレイ注釈検出の診断ログを表示
@@ -158,6 +158,14 @@ capturer.onVideoFrame = { [weak server] jpeg, cx, cy in
 
 capturer.onAudioChunk = { [weak server] pcm in
     server?.broadcastSystemAudio(pcmData: pcm)
+}
+
+capturer.onDisplayRecovered = { [weak annotationDetector] recoveredDisplay in
+    guard let annotationDetector = annotationDetector else { return }
+    Task {
+        await annotationDetector.stop()
+        annotationDetector.start(display: recoveredDisplay)
+    }
 }
 
 annotationDetector?.onAnnotationPayload = { [weak server] payload, target in

@@ -7,9 +7,13 @@ import androidx.core.content.ContextCompat
 import jp.solutus.skydiveremote.audio.DuplexAudioEngine
 import jp.solutus.skydiveremote.network.BonjourDiscovery
 import jp.solutus.skydiveremote.network.ConnectionStatus
-import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.network.DisconnectReason
 import jp.solutus.skydiveremote.network.DiscoveredHost
+import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.network.NetworkConnectivityMonitor
+import jp.solutus.skydiveremote.network.ReconnectPolicy
 import jp.solutus.skydiveremote.network.SkydiveRelayClient
+import jp.solutus.skydiveremote.service.SkydiveForegroundService
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
 import kotlinx.coroutines.CoroutineScope
@@ -21,24 +25,32 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 /**
- * Application-scoped shared session holding the WebSocket relay, audio engine, and Bonjour discovery
- * so both the phone UI (MainActivity) and Android Auto / AARE (SkydiveCarAppService) share one live
- * connection to the MacBook host even when the phone screen is off.
+ * Application-scoped shared session holding the WebSocket relay, audio engine, Bonjour discovery,
+ * automatic exponential-backoff reconnection, and Foreground Service lifecycle so both the phone UI
+ * (MainActivity) and Android Auto / AARE (SkydiveCarAppService) maintain one resilient connection.
  */
 class SkydiveSessionRepository(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("skydive_remote_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val reconnectPolicy = ReconnectPolicy()
     private val audioEngine = DuplexAudioEngine(appContext)
     private val relayClient = SkydiveRelayClient { data, offset, length ->
         audioEngine.playRemotePcmFrame(data, offset, length)
     }
     private val bonjourDiscovery = BonjourDiscovery(appContext)
+    private val networkMonitor = NetworkConnectivityMonitor(appContext) {
+        scope.launch {
+            onNetworkRestored()
+        }
+    }
 
     val connectionStatus: StateFlow<ConnectionStatus> = relayClient.status
     val statusMessage: StateFlow<String> = relayClient.statusMessage
+    val lastDisconnectReason: StateFlow<DisconnectReason> = relayClient.lastDisconnectReason
     val remoteHostName: StateFlow<String> = relayClient.remoteHostName
     val displayFrame: StateFlow<DisplayFrame?> = relayClient.displayFrame
     val annotationState: StateFlow<AnnotationState> = relayClient.annotationState
@@ -53,6 +65,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     private val _tokenText = MutableStateFlow(prefs.getString("token", "") ?: "")
     val tokenText: StateFlow<String> = _tokenText.asStateFlow()
+
+    private val _reconnectAttempt = MutableStateFlow(0)
+    val reconnectAttempt: StateFlow<Int> = _reconnectAttempt.asStateFlow()
 
     private val _isPttHeld = MutableStateFlow(false)
     val isPttHeld: StateFlow<Boolean> = _isPttHeld.asStateFlow()
@@ -76,7 +91,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val actionToast: StateFlow<String?> = _actionToast.asStateFlow()
 
     private var hasMicPermission: Boolean = checkMicPermission()
+    private var isPhoneInForeground: Boolean = false
     private var wantsConnected: Boolean = false
+    private var reconnectJob: Job? = null
     private var toastJob: Job? = null
 
     init {
@@ -86,7 +103,37 @@ class SkydiveSessionRepository(private val appContext: Context) {
         audioEngine.onPttReleasedPacket = {
             relayClient.sendPttReleaseFlush()
         }
+        relayClient.onConnected = {
+            scope.launch {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                _reconnectAttempt.value = 0
+                if (_isMobilePreset.value) {
+                    relayClient.sendPreset("mobile")
+                }
+                syncForegroundService()
+            }
+        }
+        relayClient.onDisconnected = { reason ->
+            scope.launch {
+                onPttReleased()
+                setCarMicStreamingState(false)
+                if (reason == DisconnectReason.AUTH_FAILED) {
+                    wantsConnected = false
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    _reconnectAttempt.value = 0
+                    SkydiveForegroundService.stop(appContext)
+                    showActionFeedback("認証トークンエラー: 接続設定を確認してください")
+                } else if (reconnectPolicy.shouldAutoReconnect(wantsConnected, reason)) {
+                    scheduleAutoReconnect()
+                } else {
+                    syncForegroundService()
+                }
+            }
+        }
         bonjourDiscovery.start()
+        networkMonitor.start()
     }
 
     fun checkMicPermission(): Boolean =
@@ -100,26 +147,31 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (connectionStatus.value == ConnectionStatus.CONNECTED || wantsConnected) {
             audioEngine.start(
                 hasMicPermission = granted,
-                startLocalMic = !_isCarSessionActive.value
+                startLocalMic = !_isCarSessionActive.value && isPhoneInForeground
             )
+            syncForegroundService()
         }
     }
 
     fun onPhoneForegrounded() {
+        isPhoneInForeground = true
         hasMicPermission = checkMicPermission()
         if (wantsConnected) {
             val status = connectionStatus.value
             if (status == ConnectionStatus.DISCONNECTED || status == ConnectionStatus.ERROR) {
-                connect()
+                triggerImmediateReconnectIfWanted()
             } else {
                 audioEngine.onForegrounded()
             }
+            syncForegroundService()
         }
     }
 
     fun onPhoneBackgrounded() {
+        isPhoneInForeground = false
         onPttReleased()
         if (!_isCarSessionActive.value) {
+            // Stop idle phone mic capture in background while keeping remote audio playback + FGS alive
             audioEngine.onBackgrounded()
         }
     }
@@ -129,12 +181,14 @@ class SkydiveSessionRepository(private val appContext: Context) {
         _isCarSessionActive.value = true
         audioEngine.setCarOutputMode(true)
         connectIfNeeded()
+        syncForegroundService()
     }
 
     fun onCarSessionStopped() {
         _isCarSessionActive.value = false
         setCarMicStreamingState(false)
         audioEngine.setCarOutputMode(false)
+        syncForegroundService()
     }
 
     fun connectIfNeeded() {
@@ -142,8 +196,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) {
             audioEngine.start(
                 hasMicPermission = checkMicPermission(),
-                startLocalMic = !_isCarSessionActive.value
+                startLocalMic = !_isCarSessionActive.value && isPhoneInForeground
             )
+            syncForegroundService()
             return
         }
         val saved = _endpointText.value.trim()
@@ -166,6 +221,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val target = (endpointOverride ?: _endpointText.value).trim()
         _endpointText.value = target
         wantsConnected = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _reconnectAttempt.value = 0
         hasMicPermission = checkMicPermission()
         prefs.edit()
             .putString("endpoint", target)
@@ -174,17 +232,103 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
         audioEngine.start(
             hasMicPermission = hasMicPermission,
-            startLocalMic = !_isCarSessionActive.value
+            startLocalMic = !_isCarSessionActive.value && isPhoneInForeground
         )
         relayClient.connect(target, _tokenText.value)
+        syncForegroundService()
     }
 
     fun disconnect() {
         wantsConnected = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _reconnectAttempt.value = 0
         onPttReleased()
         setCarMicStreamingState(false)
         relayClient.disconnect()
         audioEngine.stop()
+        SkydiveForegroundService.stop(appContext)
+    }
+
+    private fun scheduleAutoReconnect() {
+        if (!wantsConnected) return
+        if (reconnectJob?.isActive == true) return
+
+        val attempt = _reconnectAttempt.value
+        val jitter = (Random.nextFloat() * 2f) - 1f
+        val delayMs = reconnectPolicy.nextDelayMs(attempt, jitterSample = jitter)
+        val nextAttemptNumber = attempt + 1
+        _reconnectAttempt.value = nextAttemptNumber
+
+        val waitSec = "%.1f".format(delayMs / 1000f)
+        relayClient.updateStatusMessage("再接続待機中 (#$nextAttemptNumber · ${waitSec}秒後)...")
+        syncForegroundService()
+
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            reconnectJob = null
+            if (!wantsConnected) return@launch
+            val status = connectionStatus.value
+            if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) {
+                return@launch
+            }
+            val target = resolveBestReconnectTarget()
+            if (target.isNotEmpty()) {
+                relayClient.connect(target, _tokenText.value)
+                syncForegroundService()
+            }
+        }
+    }
+
+    private fun onNetworkRestored() {
+        if (!wantsConnected) return
+        val status = connectionStatus.value
+        if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) return
+        triggerImmediateReconnectIfWanted()
+    }
+
+    private fun triggerImmediateReconnectIfWanted() {
+        if (!wantsConnected) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val target = resolveBestReconnectTarget()
+        if (target.isNotEmpty()) {
+            relayClient.connect(target, _tokenText.value)
+            syncForegroundService()
+        }
+    }
+
+    private fun resolveBestReconnectTarget(): String {
+        val saved = _endpointText.value.trim()
+        if (saved.isNotEmpty()) return saved
+        return discoveredHosts.value.firstOrNull()?.endpoint.orEmpty()
+    }
+
+    private fun syncForegroundService() {
+        if (!wantsConnected && !_isCarSessionActive.value) {
+            SkydiveForegroundService.stop(appContext)
+            return
+        }
+        val status = connectionStatus.value
+        val hostLabel = remoteHostName.value.ifBlank { _endpointText.value.ifBlank { "MacBook" } }
+        val (title, body) = when (status) {
+            ConnectionStatus.CONNECTED ->
+                "Skydive Remote 接続中" to "$hostLabel とリアルタイム音声・画面同期中"
+
+            ConnectionStatus.CONNECTING ->
+                "Skydive Remote 接続試行中" to "$hostLabel へ接続しています..."
+
+            ConnectionStatus.DISCONNECTED,
+            ConnectionStatus.ERROR -> {
+                val attempt = _reconnectAttempt.value
+                if (attempt > 0) {
+                    "Skydive Remote 自動再接続中" to "通信復帰を待機しています (試行 #$attempt)"
+                } else {
+                    "Skydive Remote 待機中" to statusMessage.value
+                }
+            }
+        }
+        SkydiveForegroundService.startOrUpdate(appContext, title, body)
     }
 
     fun onPttPressed() {

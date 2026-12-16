@@ -74,6 +74,9 @@ class SkydiveRelayClient(
         val cursorY: Float
     )
 
+    var onConnected: (() -> Unit)? = null
+    var onDisconnected: ((DisconnectReason) -> Unit)? = null
+
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val okHttpClient = OkHttpClient.Builder()
         .socketFactory(TcpNoDelaySocketFactory())
@@ -82,6 +85,7 @@ class SkydiveRelayClient(
         .pingInterval(10, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var webSocket: WebSocket? = null
     private var pingJob: Job? = null
     private var authToken: String = ""
@@ -94,6 +98,9 @@ class SkydiveRelayClient(
 
     private val _statusMessage = MutableStateFlow("未接続")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
+
+    private val _lastDisconnectReason = MutableStateFlow(DisconnectReason.NONE)
+    val lastDisconnectReason: StateFlow<DisconnectReason> = _lastDisconnectReason.asStateFlow()
 
     private val _remoteHostName = MutableStateFlow("")
     val remoteHostName: StateFlow<String> = _remoteHostName.asStateFlow()
@@ -149,12 +156,17 @@ class SkydiveRelayClient(
         }
     }
 
+    fun updateStatusMessage(message: String) {
+        _statusMessage.value = message
+    }
+
     fun connect(endpointInput: String, token: String = "") {
-        disconnect()
+        closeActiveSocketQuietly()
         authToken = token.trim()
 
         val trimmed = endpointInput.trim()
         if (trimmed.isEmpty()) {
+            _lastDisconnectReason.value = DisconnectReason.USER_DISCONNECT
             _status.value = ConnectionStatus.ERROR
             _statusMessage.value = "MacBookのIPアドレスを入力してください"
             return
@@ -166,29 +178,44 @@ class SkydiveRelayClient(
             else -> "ws://$trimmed:8787"
         }
 
+        _lastDisconnectReason.value = DisconnectReason.NONE
         _status.value = ConnectionStatus.CONNECTING
         _statusMessage.value = "接続中: $wsUrl"
 
         val request = try {
             Request.Builder().url(wsUrl).build()
         } catch (e: Exception) {
+            _lastDisconnectReason.value = DisconnectReason.USER_DISCONNECT
             _status.value = ConnectionStatus.ERROR
             _statusMessage.value = "URL形式エラー: ${e.message}"
             return
         }
 
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== this@SkydiveRelayClient.webSocket) return
+                _lastDisconnectReason.value = DisconnectReason.NONE
                 _status.value = ConnectionStatus.CONNECTED
                 _statusMessage.value = "接続済み"
                 _annotationState.value = AnnotationState.Inactive
                 _hostSupportsAnnotations.value = false
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
+
+                if (authToken.isNotEmpty()) {
+                    val authMsg = JSONObject().apply {
+                        put("type", "auth")
+                        put("token", authToken)
+                    }
+                    ws.send(authMsg.toString())
+                }
+
                 startPingLoop()
+                onConnected?.invoke()
             }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (ws !== this@SkydiveRelayClient.webSocket) return
                 val raw = bytes.toByteArray()
                 if (raw.isEmpty()) return
 
@@ -215,7 +242,8 @@ class SkydiveRelayClient(
                 }
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== this@SkydiveRelayClient.webSocket) return
                 try {
                     val json = JSONObject(text)
                     when (json.optString("type")) {
@@ -232,6 +260,28 @@ class SkydiveRelayClient(
                                 }
                             }
                             _hostSupportsAnnotations.value = supportsAnn
+
+                            val authRequired = json.optBoolean("authRequired", false)
+                            if (authRequired) {
+                                if (authToken.isEmpty()) {
+                                    handleAuthFailure(ws, "認証トークンが必要です（接続設定で入力）")
+                                } else {
+                                    val authMsg = JSONObject().apply {
+                                        put("type", "auth")
+                                        put("token", authToken)
+                                    }
+                                    ws.send(authMsg.toString())
+                                }
+                            }
+                        }
+
+                        "auth_ok" -> {
+                            _statusMessage.value = "接続済み (認証OK)"
+                        }
+
+                        "auth_error" -> {
+                            val msg = json.optString("message", "認証トークンが一致しません")
+                            handleAuthFailure(ws, msg)
                         }
 
                         "annotation" -> {
@@ -266,43 +316,72 @@ class SkydiveRelayClient(
                 }
             }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== this@SkydiveRelayClient.webSocket) return
                 pingJob?.cancel()
+                this@SkydiveRelayClient.webSocket = null
+                if (_lastDisconnectReason.value == DisconnectReason.AUTH_FAILED) return
+
+                _lastDisconnectReason.value = DisconnectReason.REMOTE_CLOSED
                 _status.value = ConnectionStatus.DISCONNECTED
                 _statusMessage.value = "切断されました"
-                _annotationState.value = AnnotationState.Inactive
-                _hostSupportsAnnotations.value = false
-                _fps.value = 0
-                _rttMs.value = null
+                resetStreamMetrics()
+                onDisconnected?.invoke(DisconnectReason.REMOTE_CLOSED)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== this@SkydiveRelayClient.webSocket) return
                 pingJob?.cancel()
+                this@SkydiveRelayClient.webSocket = null
+                if (_lastDisconnectReason.value == DisconnectReason.AUTH_FAILED) return
+
+                _lastDisconnectReason.value = DisconnectReason.TRANSIENT_NETWORK_ERROR
                 _status.value = ConnectionStatus.ERROR
                 _statusMessage.value = "通信エラー: ${t.localizedMessage ?: "接続失敗"}"
-                _annotationState.value = AnnotationState.Inactive
-                _hostSupportsAnnotations.value = false
-                _fps.value = 0
-                _rttMs.value = null
+                resetStreamMetrics()
+                onDisconnected?.invoke(DisconnectReason.TRANSIENT_NETWORK_ERROR)
             }
         })
     }
 
-    fun disconnect() {
+    private fun handleAuthFailure(ws: WebSocket, message: String) {
+        pingJob?.cancel()
+        if (this.webSocket === ws) {
+            this.webSocket = null
+        }
+        _lastDisconnectReason.value = DisconnectReason.AUTH_FAILED
+        _status.value = ConnectionStatus.ERROR
+        _statusMessage.value = message
+        resetStreamMetrics()
+        runCatching { ws.close(1008, "Auth failed") }
+        onDisconnected?.invoke(DisconnectReason.AUTH_FAILED)
+    }
+
+    private fun closeActiveSocketQuietly() {
         pingJob?.cancel()
         pingJob = null
-        webSocket?.close(1000, "User disconnect")
+        val old = webSocket
         webSocket = null
-        _status.value = ConnectionStatus.DISCONNECTED
-        _statusMessage.value = "未接続"
+        old?.close(1000, "Reconnect")
+    }
+
+    private fun resetStreamMetrics() {
         _annotationState.value = AnnotationState.Inactive
         _hostSupportsAnnotations.value = false
         _fps.value = 0
         _rttMs.value = null
+    }
+
+    fun disconnect() {
+        closeActiveSocketQuietly()
+        _lastDisconnectReason.value = DisconnectReason.USER_DISCONNECT
+        _status.value = ConnectionStatus.DISCONNECTED
+        _statusMessage.value = "未接続"
+        resetStreamMetrics()
     }
 
     fun sendPttAudioPacket(packetWithHeader0x03: ByteArray) {

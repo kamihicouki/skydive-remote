@@ -4,8 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import jp.solutus.skydiveremote.SkydiveApplication
 import jp.solutus.skydiveremote.network.ConnectionStatus
-import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.DiscoveredHost
+import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +26,7 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
 
     val endpointText: StateFlow<String> = repository.endpointText
     val tokenText: StateFlow<String> = repository.tokenText
+    val reconnectAttempt: StateFlow<Int> = repository.reconnectAttempt
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
     val followMode: StateFlow<FollowMode> = repository.followMode
     val isMobilePreset: StateFlow<Boolean> = repository.isMobilePreset
