@@ -114,6 +114,9 @@ class SkydiveRelayClient(
     private val _hostSupportsAnnotations = MutableStateFlow(false)
     val hostSupportsAnnotations: StateFlow<Boolean> = _hostSupportsAnnotations.asStateFlow()
 
+    private val _hostSupportsRemoteInput = MutableStateFlow(false)
+    val hostSupportsRemoteInput: StateFlow<Boolean> = _hostSupportsRemoteInput.asStateFlow()
+
     private val _fps = MutableStateFlow(0)
     val fps: StateFlow<Int> = _fps.asStateFlow()
 
@@ -199,6 +202,7 @@ class SkydiveRelayClient(
                 _statusMessage.value = "接続済み"
                 _annotationState.value = AnnotationState.Inactive
                 _hostSupportsAnnotations.value = false
+                _hostSupportsRemoteInput.value = false
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
 
@@ -251,15 +255,17 @@ class SkydiveRelayClient(
                             _remoteHostName.value = json.optString("host", "MacBook")
                             val caps = json.optJSONArray("capabilities")
                             var supportsAnn = false
+                            var supportsInput = false
                             if (caps != null) {
                                 for (i in 0 until caps.length()) {
-                                    if (caps.optString(i) == "annotation_v1") {
-                                        supportsAnn = true
-                                        break
+                                    when (caps.optString(i)) {
+                                        "annotation_v1" -> supportsAnn = true
+                                        "remote_input_v1" -> supportsInput = true
                                     }
                                 }
                             }
                             _hostSupportsAnnotations.value = supportsAnn
+                            _hostSupportsRemoteInput.value = supportsInput
 
                             val authRequired = json.optBoolean("authRequired", false)
                             if (authRequired) {
@@ -372,6 +378,7 @@ class SkydiveRelayClient(
     private fun resetStreamMetrics() {
         _annotationState.value = AnnotationState.Inactive
         _hostSupportsAnnotations.value = false
+        _hostSupportsRemoteInput.value = false
         _fps.value = 0
         _rttMs.value = null
     }
@@ -387,7 +394,6 @@ class SkydiveRelayClient(
     fun sendPttAudioPacket(packetWithHeader0x03: ByteArray) {
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return
-        // Drop mic packets if outbound queue exceeds 64 KB so audio never lags
         if (ws.queueSize() > 65_536L) return
         ws.send(packetWithHeader0x03.toByteString(0, packetWithHeader0x03.size))
     }
@@ -412,6 +418,55 @@ class SkydiveRelayClient(
         val payload = JSONObject().apply {
             put("type", "preset")
             put("mode", mode)
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendRemoteClick(normX: Float, normY: Float, rightButton: Boolean = false, clicks: Int = 1) {
+        val payload = JSONObject().apply {
+            put("type", "input")
+            put("action", "click")
+            put("x", normX.coerceIn(0f, 1f).toDouble())
+            put("y", normY.coerceIn(0f, 1f).toDouble())
+            put("button", if (rightButton) "right" else "left")
+            put("clicks", clicks.coerceIn(1, 3))
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendRemoteScroll(dx: Int, dy: Int, normX: Float? = null, normY: Float? = null) {
+        val payload = JSONObject().apply {
+            put("type", "input")
+            put("action", "scroll")
+            put("dx", dx)
+            put("dy", dy)
+            normX?.let { put("x", it.coerceIn(0f, 1f).toDouble()) }
+            normY?.let { put("y", it.coerceIn(0f, 1f).toDouble()) }
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendRemoteText(text: String, submitReturn: Boolean) {
+        if (text.isEmpty()) return
+        val payload = JSONObject().apply {
+            put("type", "input")
+            put("action", "text")
+            put("text", text)
+            put("submit", submitReturn)
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendRemoteKey(keyName: String) {
+        if (keyName.isBlank()) return
+        val payload = JSONObject().apply {
+            put("type", "input")
+            put("action", "key")
+            put("key", keyName.trim())
             if (authToken.isNotEmpty()) put("token", authToken)
         }
         webSocket?.send(payload.toString())

@@ -3,6 +3,7 @@ package jp.solutus.skydiveremote.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import jp.solutus.skydiveremote.SkydiveApplication
+import jp.solutus.skydiveremote.network.ConnectionProfile
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.DisplayFrame
@@ -19,16 +20,19 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val displayFrame: StateFlow<DisplayFrame?> = repository.displayFrame
     val annotationState: StateFlow<AnnotationState> = repository.annotationState
     val hostSupportsAnnotations: StateFlow<Boolean> = repository.hostSupportsAnnotations
+    val hostSupportsRemoteInput: StateFlow<Boolean> = repository.hostSupportsRemoteInput
     val fps: StateFlow<Int> = repository.fps
     val rttMs: StateFlow<Long?> = repository.rttMs
     val micLevel: StateFlow<Float> = repository.micLevel
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = repository.discoveredHosts
+    val savedProfiles: StateFlow<List<ConnectionProfile>> = repository.savedProfiles
 
     val endpointText: StateFlow<String> = repository.endpointText
     val tokenText: StateFlow<String> = repository.tokenText
     val reconnectAttempt: StateFlow<Int> = repository.reconnectAttempt
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
     val followMode: StateFlow<FollowMode> = repository.followMode
+    val isRemoteTouchEnabled: StateFlow<Boolean> = repository.isRemoteTouchEnabled
     val isMobilePreset: StateFlow<Boolean> = repository.isMobilePreset
     val isSpeakerMuted: StateFlow<Boolean> = repository.isSpeakerMuted
     val actionToast: StateFlow<String?> = repository.actionToast
@@ -38,12 +42,23 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun onAppBackgrounded() = repository.onPhoneBackgrounded()
     fun updateEndpoint(value: String) = repository.updateEndpoint(value)
     fun updateToken(value: String) = repository.updateToken(value)
+    fun saveCurrentProfile(name: String) = repository.saveCurrentProfile(name)
+    fun connectToProfile(profile: ConnectionProfile) = repository.connectToProfile(profile)
+    fun deleteProfile(profileId: String) = repository.deleteProfile(profileId)
     fun connect(endpointOverride: String? = null) = repository.connect(endpointOverride)
     fun disconnect() = repository.disconnect()
     fun onPttPressed() = repository.onPttPressed()
     fun onPttReleased() = repository.onPttReleased()
     fun cycleFollowMode() { repository.cycleFollowMode() }
     fun toggleCursorFollowZoom() { repository.cycleFollowMode() }
+    fun toggleRemoteTouchMode() = repository.toggleRemoteTouchMode()
+    fun sendRemoteClick(normX: Float, normY: Float, rightButton: Boolean = false, clicks: Int = 1) =
+        repository.sendRemoteClick(normX, normY, rightButton, clicks)
+    fun sendRemoteScroll(dx: Int, dy: Int, normX: Float? = null, normY: Float? = null) =
+        repository.sendRemoteScroll(dx, dy, normX, normY)
+    fun sendRemoteText(text: String, submitReturn: Boolean) =
+        repository.sendRemoteText(text, submitReturn)
+    fun sendRemoteKey(keyName: String) = repository.sendRemoteKey(keyName)
     fun toggleStreamPreset() = repository.toggleStreamPreset()
     fun toggleSpeakerMute() = repository.toggleSpeakerMute()
     fun triggerToggleSkydive() { repository.triggerToggleSkydive() }

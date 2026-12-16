@@ -1,6 +1,15 @@
 import Foundation
 import Network
 
+/// Remote pointer, scroll, text, and key actions dispatched over JSON text frames (`"type": "input"`).
+enum RemoteInputCommand {
+    case click(x: Double, y: Double, button: RemoteInputInjector.MouseButton, clicks: Int)
+    case move(x: Double, y: Double)
+    case scroll(dx: Int32, dy: Int32, x: Double?, y: Double?)
+    case text(String, submitReturn: Bool)
+    case key(String)
+}
+
 /// Low-latency WebSocket relay server built on macOS Network.framework (TCP_NODELAY + Bonjour).
 ///
 /// Binary wire protocol:
@@ -10,11 +19,12 @@ import Network
 /// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer immediately)
 ///
 /// Text wire protocol (UTF-8 JSON):
-/// - `{"type":"hello","host":"...","audioSampleRate":24000,"authRequired":false,"capabilities":["annotation_v1","auth_v1"]}` (Mac -> Android)
+/// - `{"type":"hello","host":"...","audioSampleRate":24000,"authRequired":false,"capabilities":["annotation_v1","auth_v1","remote_input_v1"]}`
 /// - `{"type":"auth","token":"..."}` -> replies `{"type":"auth_ok"}` or `{"type":"auth_error","message":"..."}`
-/// - `{"type":"annotation","active":true|false,"x":0.5,"y":0.5,"w":0.1,"h":0.1,"source":"overlay_pixels"}` (Mac -> Android)
-/// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}` (Android -> Mac)
-/// - `{"type":"preset","mode":"lan"|"mobile"}` (Android -> Mac)
+/// - `{"type":"annotation","active":true|false,"x":0.5,"y":0.5,"w":0.1,"h":0.1,"source":"overlay_pixels"}`
+/// - `{"type":"shortcut","action":"toggle_voice"|"toggle_skydive"|"emergency_stop"}`
+/// - `{"type":"input","action":"click"|"move"|"scroll"|"text"|"key", ...}`
+/// - `{"type":"preset","mode":"lan"|"mobile"}`
 /// - `{"type":"ping","ts":123456789}` -> replies `{"type":"pong","ts":123456789}`
 final class WebSocketRelayServer {
     private final class ClientSession {
@@ -32,6 +42,7 @@ final class WebSocketRelayServer {
     var onPttAudioPacket: ((Data) -> Void)?
     var onPttReleased: (() -> Void)?
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
+    var onRemoteInputRequested: ((RemoteInputCommand) -> Void)?
     var onPresetRequested: ((StreamPreset) -> Void)?
     var onClientCountChanged: ((Int) -> Void)?
 
@@ -134,7 +145,6 @@ final class WebSocketRelayServer {
 
         for session in activeSessions {
             serverQueue.async {
-                // Drop frame for slow clients instead of building TCP buffer lag
                 guard !session.isSendingVideo else { return }
                 session.isSendingVideo = true
                 let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
@@ -246,7 +256,7 @@ final class WebSocketRelayServer {
     }
 
     private func sendHello(to session: ClientSession) {
-        var capabilities: [String] = ["auth_v1"]
+        var capabilities: [String] = ["auth_v1", "remote_input_v1"]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
         }
@@ -399,10 +409,52 @@ final class WebSocketRelayServer {
                let action = ShortcutInjector.Action(rawValue: actionStr) {
                 onShortcutRequested?(action)
             }
+
+        case "input":
+            handleRemoteInputJSON(json)
+
         case "preset":
             if let mode = json["mode"] as? String {
                 onPresetRequested?(StreamPreset.from(mode: mode))
             }
+
+        default:
+            break
+        }
+    }
+
+    private func handleRemoteInputJSON(_ json: [String: Any]) {
+        guard let action = json["action"] as? String else { return }
+        switch action {
+        case "click":
+            guard let x = (json["x"] as? NSNumber)?.doubleValue,
+                  let y = (json["y"] as? NSNumber)?.doubleValue else { return }
+            let btnStr = (json["button"] as? String) ?? "left"
+            let btn = RemoteInputInjector.MouseButton(rawValue: btnStr) ?? .left
+            let clicks = (json["clicks"] as? NSNumber)?.intValue ?? 1
+            onRemoteInputRequested?(.click(x: x, y: y, button: btn, clicks: clicks))
+
+        case "move":
+            guard let x = (json["x"] as? NSNumber)?.doubleValue,
+                  let y = (json["y"] as? NSNumber)?.doubleValue else { return }
+            onRemoteInputRequested?(.move(x: x, y: y))
+
+        case "scroll":
+            let dx = Int32(clamping: (json["dx"] as? NSNumber)?.intValue ?? 0)
+            let dy = Int32(clamping: (json["dy"] as? NSNumber)?.intValue ?? 0)
+            let x = (json["x"] as? NSNumber)?.doubleValue
+            let y = (json["y"] as? NSNumber)?.doubleValue
+            onRemoteInputRequested?(.scroll(dx: dx, dy: dy, x: x, y: y))
+
+        case "text":
+            guard let text = json["text"] as? String, !text.isEmpty else { return }
+            let submit = (json["submit"] as? Bool) ?? false
+            onRemoteInputRequested?(.text(text, submitReturn: submit))
+
+        case "key":
+            guard let key = json["key"] as? String, !key.isEmpty else { return }
+            onRemoteInputRequested?(.key(key))
+
         default:
             break
         }
