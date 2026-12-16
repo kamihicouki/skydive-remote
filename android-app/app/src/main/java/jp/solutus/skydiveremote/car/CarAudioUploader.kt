@@ -14,18 +14,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Captures vehicle microphone audio via AndroidX Car App Library [CarAudioRecord]
- * (16 kHz mono s16le from AARE / Android Auto), resamples to 24 kHz mono s16le, and streams
- * `[0x03]` packets to the MacBook host.
- *
- * If the host cannot open [CarAudioRecord] (for example, Car API level < 5 or host refusal),
- * falls back cleanly to [SkydiveSessionRepository.setFallbackPhoneMicStreaming] (which works
- * with AARE's Shizuku "Car microphone for phone apps" routing).
+ * (16 kHz mono s16le from AARE / Android Auto), resamples to 24 kHz mono s16le, streams
+ * `[0x03]` packets to the MacBook host, and runs [CarVoiceActivityDetector] to automatically
+ * stop transmission after trailing silence or max duration for safe hands-free driving.
  */
 class CarAudioUploader(
     private val carContext: CarContext,
@@ -42,6 +40,7 @@ class CarAudioUploader(
     private val active = AtomicBoolean(false)
     private val usingFallbackMic = AtomicBoolean(false)
     private val resampler = Pcm16kTo24kResampler()
+    private val vad = CarVoiceActivityDetector()
 
     @Volatile
     private var carAudioRecord: CarAudioRecord? = null
@@ -73,6 +72,7 @@ class CarAudioUploader(
         }
 
         repository.connectIfNeeded()
+        vad.reset(System.currentTimeMillis())
 
         val record = try {
             CarAudioRecord.create(carContext).also { it.startRecording() }
@@ -85,7 +85,26 @@ class CarAudioUploader(
             usingFallbackMic.set(true)
             active.set(true)
             repository.setFallbackPhoneMicStreaming(true)
-            onStateChanged(true, "マイク送信中 (端末/Shizuku)")
+            onStateChanged(true, "マイク送信中 (自動停止VAD有効)")
+
+            readJob = scope.launch {
+                var stopMessage: String? = null
+                try {
+                    while (isActive && active.get()) {
+                        delay(40L)
+                        val eval = vad.onAudioFrame(
+                            level = repository.micLevel.value,
+                            nowMs = System.currentTimeMillis()
+                        )
+                        if (eval.shouldStop) {
+                            stopMessage = stopReasonLabel(eval.stopReason)
+                            break
+                        }
+                    }
+                } finally {
+                    stopInternal(notify = true, statusText = stopMessage)
+                }
+            }
             return true
         }
 
@@ -94,10 +113,11 @@ class CarAudioUploader(
         resampler.reset()
         active.set(true)
         repository.setCarMicStreamingState(true)
-        onStateChanged(true, "車載マイク送信中")
+        onStateChanged(true, "車載マイク送信中 (話し終えると自動停止)")
 
         readJob = scope.launch {
             val buf = ByteArray(CHUNK_BYTES_16K)
+            var stopMessage: String? = null
             try {
                 while (isActive && active.get()) {
                     val bytesRead = try {
@@ -107,30 +127,44 @@ class CarAudioUploader(
                         -1
                     }
                     if (bytesRead <= 0) {
-                        // Host stopped the car microphone (e.g., second steering-wheel button press)
                         break
                     }
                     val (packet, level) = resampler.upsampleToWirePacket(buf, bytesRead)
                     if (packet.size > 1) {
                         repository.sendCarAudioPacket(packet, level)
                     }
+                    val eval = vad.onAudioFrame(level = level, nowMs = System.currentTimeMillis())
+                    if (eval.shouldStop) {
+                        stopMessage = stopReasonLabel(eval.stopReason)
+                        break
+                    }
                 }
             } finally {
-                stopInternal(notify = true)
+                stopInternal(notify = true, statusText = stopMessage)
             }
         }
         return true
     }
 
+    private fun stopReasonLabel(reason: CarVoiceActivityDetector.StopReason): String? = when (reason) {
+        CarVoiceActivityDetector.StopReason.TRAILING_SILENCE -> "発話終了により送信完了"
+        CarVoiceActivityDetector.StopReason.INITIAL_NO_SPEECH -> "無音のためマイク送信を停止"
+        CarVoiceActivityDetector.StopReason.MAX_DURATION -> "最大録音時間(45秒)に達したため自動停止"
+        CarVoiceActivityDetector.StopReason.NONE -> null
+    }
+
     fun stop() {
-        stopInternal(notify = true)
+        stopInternal(notify = true, statusText = null)
     }
 
     @androidx.annotation.OptIn(ExperimentalCarApi::class)
-    private fun stopInternal(notify: Boolean) {
+    private fun stopInternal(notify: Boolean, statusText: String?) {
         val wasActive = active.getAndSet(false)
-        readJob?.cancel()
+        val currentJob = readJob
         readJob = null
+        if (currentJob != null && currentJob.isActive) {
+            currentJob.cancel()
+        }
 
         val rec = carAudioRecord
         carAudioRecord = null
@@ -145,12 +179,12 @@ class CarAudioUploader(
         }
 
         if (wasActive && notify) {
-            onStateChanged(false, null)
+            onStateChanged(false, statusText)
         }
     }
 
     fun destroy() {
-        stopInternal(notify = false)
+        stopInternal(notify = false, statusText = null)
         scope.cancel()
     }
 }

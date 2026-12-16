@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import jp.solutus.skydiveremote.audio.DuplexAudioEngine
 import jp.solutus.skydiveremote.network.BonjourDiscovery
+import jp.solutus.skydiveremote.network.ConnectionProfile
+import jp.solutus.skydiveremote.network.ConnectionProfileStore
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DisconnectReason
 import jp.solutus.skydiveremote.network.DiscoveredHost
@@ -25,17 +27,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.UUID
 import kotlin.random.Random
 
 /**
  * Application-scoped shared session holding the WebSocket relay, audio engine, Bonjour discovery,
- * automatic exponential-backoff reconnection, and Foreground Service lifecycle so both the phone UI
- * (MainActivity) and Android Auto / AARE (SkydiveCarAppService) maintain one resilient connection.
+ * saved LAN/Tailscale connection profiles, remote pointer/text controls, and Foreground Service.
  */
 class SkydiveSessionRepository(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("skydive_remote_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val profileStore = ConnectionProfileStore(prefs)
     private val reconnectPolicy = ReconnectPolicy()
     private val audioEngine = DuplexAudioEngine(appContext)
     private val relayClient = SkydiveRelayClient { data, offset, length ->
@@ -55,10 +58,14 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val displayFrame: StateFlow<DisplayFrame?> = relayClient.displayFrame
     val annotationState: StateFlow<AnnotationState> = relayClient.annotationState
     val hostSupportsAnnotations: StateFlow<Boolean> = relayClient.hostSupportsAnnotations
+    val hostSupportsRemoteInput: StateFlow<Boolean> = relayClient.hostSupportsRemoteInput
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
     val micLevel: StateFlow<Float> = audioEngine.micLevel
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = bonjourDiscovery.hosts
+
+    private val _savedProfiles = MutableStateFlow(profileStore.listProfiles())
+    val savedProfiles: StateFlow<List<ConnectionProfile>> = _savedProfiles.asStateFlow()
 
     private val _endpointText = MutableStateFlow(prefs.getString("endpoint", "192.168.1.10:8787") ?: "")
     val endpointText: StateFlow<String> = _endpointText.asStateFlow()
@@ -81,6 +88,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private val _followMode = MutableStateFlow(FollowMode.fromPref(prefs.getString("follow_mode", null)))
     val followMode: StateFlow<FollowMode> = _followMode.asStateFlow()
 
+    private val _isRemoteTouchEnabled = MutableStateFlow(false)
+    val isRemoteTouchEnabled: StateFlow<Boolean> = _isRemoteTouchEnabled.asStateFlow()
+
     private val _isMobilePreset = MutableStateFlow(false)
     val isMobilePreset: StateFlow<Boolean> = _isMobilePreset.asStateFlow()
 
@@ -90,6 +100,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private val _actionToast = MutableStateFlow<String?>(null)
     val actionToast: StateFlow<String?> = _actionToast.asStateFlow()
 
+    private var activeAttemptEndpoint: String = _endpointText.value
+    private var activeAttemptToken: String = _tokenText.value
     private var hasMicPermission: Boolean = checkMicPermission()
     private var isPhoneInForeground: Boolean = false
     private var wantsConnected: Boolean = false
@@ -108,6 +120,18 @@ class SkydiveSessionRepository(private val appContext: Context) {
                 reconnectJob?.cancel()
                 reconnectJob = null
                 _reconnectAttempt.value = 0
+                if (activeAttemptEndpoint.isNotBlank()) {
+                    _endpointText.value = activeAttemptEndpoint
+                    _tokenText.value = activeAttemptToken
+                    val defaultLabel = inferDefaultProfileName(activeAttemptEndpoint)
+                    profileStore.recordSuccessfulConnection(
+                        endpoint = activeAttemptEndpoint,
+                        token = activeAttemptToken,
+                        defaultName = defaultLabel,
+                        preferMobilePreset = _isMobilePreset.value
+                    )
+                    _savedProfiles.value = profileStore.listProfiles()
+                }
                 if (_isMobilePreset.value) {
                     relayClient.sendPreset("mobile")
                 }
@@ -134,6 +158,15 @@ class SkydiveSessionRepository(private val appContext: Context) {
         }
         bonjourDiscovery.start()
         networkMonitor.start()
+    }
+
+    private fun inferDefaultProfileName(endpoint: String): String {
+        val host = endpoint.substringBefore(':').lowercase()
+        return when {
+            host.startsWith("100.") -> "Tailscale ($endpoint)"
+            host.startsWith("192.168.") || host.startsWith("10.") -> "LAN ($endpoint)"
+            else -> remoteHostName.value.ifBlank { endpoint }
+        }
     }
 
     fun checkMicPermission(): Boolean =
@@ -171,7 +204,6 @@ class SkydiveSessionRepository(private val appContext: Context) {
         isPhoneInForeground = false
         onPttReleased()
         if (!_isCarSessionActive.value) {
-            // Stop idle phone mic capture in background while keeping remote audio playback + FGS alive
             audioEngine.onBackgrounded()
         }
     }
@@ -201,11 +233,16 @@ class SkydiveSessionRepository(private val appContext: Context) {
             syncForegroundService()
             return
         }
-        val saved = _endpointText.value.trim()
-        val discovered = discoveredHosts.value.firstOrNull()?.endpoint
-        val target = saved.ifEmpty { discovered ?: "" }
-        if (target.isNotEmpty()) {
-            connect(target)
+        val candidates = profileStore.orderedFallbackCandidates(
+            primaryEndpoint = _endpointText.value.trim(),
+            primaryToken = _tokenText.value.trim(),
+            profiles = _savedProfiles.value,
+            discoveredEndpoints = discoveredHosts.value.map { it.endpoint }
+        )
+        val first = candidates.firstOrNull()
+        if (first != null) {
+            _tokenText.value = first.second
+            connect(first.first)
         }
     }
 
@@ -217,9 +254,48 @@ class SkydiveSessionRepository(private val appContext: Context) {
         _tokenText.value = value
     }
 
+    fun saveCurrentProfile(customName: String) {
+        val ep = _endpointText.value.trim()
+        if (ep.isEmpty()) {
+            showActionFeedback("保存する接続先IPを入力してください")
+            return
+        }
+        val cleanName = customName.trim().ifEmpty { inferDefaultProfileName(ep) }
+        val existing = _savedProfiles.value.firstOrNull {
+            it.endpoint.equals(ep, ignoreCase = true)
+        }
+        val profile = ConnectionProfile(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            name = cleanName,
+            endpoint = ep,
+            token = _tokenText.value.trim(),
+            preferMobilePreset = _isMobilePreset.value,
+            lastConnectedAtMs = existing?.lastConnectedAtMs ?: System.currentTimeMillis()
+        )
+        _savedProfiles.value = profileStore.upsert(profile)
+        showActionFeedback("プロファイル「$cleanName」を保存しました")
+    }
+
+    fun connectToProfile(profile: ConnectionProfile) {
+        _endpointText.value = profile.endpoint
+        _tokenText.value = profile.token
+        if (profile.preferMobilePreset != _isMobilePreset.value) {
+            _isMobilePreset.value = profile.preferMobilePreset
+        }
+        connect(profile.endpoint)
+    }
+
+    fun deleteProfile(profileId: String) {
+        _savedProfiles.value = profileStore.delete(profileId)
+        showActionFeedback("接続プロファイルを削除しました")
+    }
+
     fun connect(endpointOverride: String? = null) {
         val target = (endpointOverride ?: _endpointText.value).trim()
+        val token = _tokenText.value.trim()
         _endpointText.value = target
+        activeAttemptEndpoint = target
+        activeAttemptToken = token
         wantsConnected = true
         reconnectJob?.cancel()
         reconnectJob = null
@@ -227,14 +303,14 @@ class SkydiveSessionRepository(private val appContext: Context) {
         hasMicPermission = checkMicPermission()
         prefs.edit()
             .putString("endpoint", target)
-            .putString("token", _tokenText.value.trim())
+            .putString("token", token)
             .apply()
 
         audioEngine.start(
             hasMicPermission = hasMicPermission,
             startLocalMic = !_isCarSessionActive.value && isPhoneInForeground
         )
-        relayClient.connect(target, _tokenText.value)
+        relayClient.connect(target, token)
         syncForegroundService()
     }
 
@@ -260,8 +336,10 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val nextAttemptNumber = attempt + 1
         _reconnectAttempt.value = nextAttemptNumber
 
+        val candidate = resolveReconnectCandidate(nextAttemptNumber)
+        val candidateLabel = candidate?.first ?: _endpointText.value
         val waitSec = "%.1f".format(delayMs / 1000f)
-        relayClient.updateStatusMessage("再接続待機中 (#$nextAttemptNumber · ${waitSec}秒後)...")
+        relayClient.updateStatusMessage("再接続待機 (#$nextAttemptNumber · $candidateLabel · ${waitSec}秒後)...")
         syncForegroundService()
 
         reconnectJob = scope.launch {
@@ -272,9 +350,11 @@ class SkydiveSessionRepository(private val appContext: Context) {
             if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) {
                 return@launch
             }
-            val target = resolveBestReconnectTarget()
-            if (target.isNotEmpty()) {
-                relayClient.connect(target, _tokenText.value)
+            val nextCandidate = resolveReconnectCandidate(nextAttemptNumber)
+            if (nextCandidate != null) {
+                activeAttemptEndpoint = nextCandidate.first
+                activeAttemptToken = nextCandidate.second
+                relayClient.connect(nextCandidate.first, nextCandidate.second)
                 syncForegroundService()
             }
         }
@@ -291,17 +371,25 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (!wantsConnected) return
         reconnectJob?.cancel()
         reconnectJob = null
-        val target = resolveBestReconnectTarget()
-        if (target.isNotEmpty()) {
-            relayClient.connect(target, _tokenText.value)
+        val candidate = resolveReconnectCandidate(_reconnectAttempt.value + 1)
+        if (candidate != null) {
+            activeAttemptEndpoint = candidate.first
+            activeAttemptToken = candidate.second
+            relayClient.connect(candidate.first, candidate.second)
             syncForegroundService()
         }
     }
 
-    private fun resolveBestReconnectTarget(): String {
-        val saved = _endpointText.value.trim()
-        if (saved.isNotEmpty()) return saved
-        return discoveredHosts.value.firstOrNull()?.endpoint.orEmpty()
+    private fun resolveReconnectCandidate(attemptNumber: Int): Pair<String, String>? {
+        val candidates = profileStore.orderedFallbackCandidates(
+            primaryEndpoint = _endpointText.value.trim(),
+            primaryToken = _tokenText.value.trim(),
+            profiles = _savedProfiles.value,
+            discoveredEndpoints = discoveredHosts.value.map { it.endpoint }
+        )
+        if (candidates.isEmpty()) return null
+        val idx = ((attemptNumber - 1).coerceAtLeast(0)) % candidates.size
+        return candidates[idx]
     }
 
     private fun syncForegroundService() {
@@ -310,7 +398,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             return
         }
         val status = connectionStatus.value
-        val hostLabel = remoteHostName.value.ifBlank { _endpointText.value.ifBlank { "MacBook" } }
+        val hostLabel = remoteHostName.value.ifBlank { activeAttemptEndpoint.ifBlank { "MacBook" } }
         val (title, body) = when (status) {
             ConnectionStatus.CONNECTED ->
                 "Skydive Remote 接続中" to "$hostLabel とリアルタイム音声・画面同期中"
@@ -322,7 +410,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             ConnectionStatus.ERROR -> {
                 val attempt = _reconnectAttempt.value
                 if (attempt > 0) {
-                    "Skydive Remote 自動再接続中" to "通信復帰を待機しています (試行 #$attempt)"
+                    "Skydive Remote 自動再接続中" to "LAN/Tailscale 候補を自動試行中 (#$attempt)"
                 } else {
                     "Skydive Remote 待機中" to statusMessage.value
                 }
@@ -388,6 +476,42 @@ class SkydiveSessionRepository(private val appContext: Context) {
         }
         showActionFeedback(next.toastDescription + hostNote)
         return next
+    }
+
+    fun toggleRemoteTouchMode() {
+        val next = !_isRemoteTouchEnabled.value
+        _isRemoteTouchEnabled.value = next
+        showActionFeedback(
+            if (next) "タッチ操作オン（タップ=クリック / 長押し=右クリック / ドラッグ=スクロール）"
+            else "タッチ操作オフ（視点パン・ピンチズーム）"
+        )
+    }
+
+    fun sendRemoteClick(normX: Float, normY: Float, rightButton: Boolean = false, clicks: Int = 1) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        relayClient.sendRemoteClick(normX, normY, rightButton, clicks)
+    }
+
+    fun sendRemoteScroll(dx: Int, dy: Int, normX: Float? = null, normY: Float? = null) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        relayClient.sendRemoteScroll(dx, dy, normX, normY)
+    }
+
+    fun sendRemoteText(text: String, submitReturn: Boolean) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のためテキストを送信できません")
+            return
+        }
+        relayClient.sendRemoteText(text, submitReturn)
+        showActionFeedback("テキストを送信しました")
+    }
+
+    fun sendRemoteKey(keyName: String) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のためキーを送信できません")
+            return
+        }
+        relayClient.sendRemoteKey(keyName)
     }
 
     fun toggleStreamPreset() {
