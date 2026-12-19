@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import jp.solutus.skydiveremote.audio.ImaAdpcmCodec
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.video.H264VideoDecoder
+import jp.solutus.skydiveremote.voice.MacActiveTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -147,6 +148,12 @@ class SkydiveRelayClient(
     private val _hostSupportsH264 = MutableStateFlow(false)
     val hostSupportsH264: StateFlow<Boolean> = _hostSupportsH264.asStateFlow()
 
+    private val _hostSupportsVoiceTargets = MutableStateFlow(false)
+    val hostSupportsVoiceTargets: StateFlow<Boolean> = _hostSupportsVoiceTargets.asStateFlow()
+
+    private val _macActiveTarget = MutableStateFlow(MacActiveTarget.Unknown)
+    val macActiveTarget: StateFlow<MacActiveTarget> = _macActiveTarget.asStateFlow()
+
     private val _fps = MutableStateFlow(0)
     val fps: StateFlow<Int> = _fps.asStateFlow()
 
@@ -268,6 +275,8 @@ class SkydiveRelayClient(
                 _hostSupportsRemoteInput.value = false
                 _hostSupportsAdpcmAudio.value = false
                 _hostSupportsH264.value = false
+                _hostSupportsVoiceTargets.value = false
+                _macActiveTarget.value = MacActiveTarget.Unknown
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
 
@@ -369,6 +378,7 @@ class SkydiveRelayClient(
                             var supportsInput = false
                             var supportsAdpcm = false
                             var supportsH264 = false
+                            var supportsVoiceTargets = false
                             if (caps != null) {
                                 for (i in 0 until caps.length()) {
                                     when (caps.optString(i)) {
@@ -376,6 +386,7 @@ class SkydiveRelayClient(
                                         "remote_input_v1" -> supportsInput = true
                                         "adpcm_audio_v1" -> supportsAdpcm = true
                                         "h264_v1" -> supportsH264 = true
+                                        "voice_targets_v1" -> supportsVoiceTargets = true
                                     }
                                 }
                             }
@@ -383,6 +394,7 @@ class SkydiveRelayClient(
                             _hostSupportsRemoteInput.value = supportsInput
                             _hostSupportsAdpcmAudio.value = supportsAdpcm
                             _hostSupportsH264.value = supportsH264
+                            _hostSupportsVoiceTargets.value = supportsVoiceTargets
 
                             val authRequired = json.optBoolean("authRequired", false)
                             if (authRequired) {
@@ -408,6 +420,17 @@ class SkydiveRelayClient(
                         "auth_error" -> {
                             val msg = json.optString("message", "認証トークンが一致しません")
                             handleAuthFailure(ws, msg)
+                        }
+
+                        "active_target" -> {
+                            _macActiveTarget.value = MacActiveTarget(
+                                resolved = json.optString("resolved", "skydive"),
+                                route = json.optString("route", "skydive_audio"),
+                                appName = json.optString("appName", ""),
+                                windowTitle = json.optString("windowTitle", ""),
+                                hasTextInput = json.optBoolean("hasTextInput", false),
+                                skydiveVisible = json.optBoolean("skydiveVisible", false)
+                            )
                         }
 
                         "annotation" -> {
@@ -553,6 +576,8 @@ class SkydiveRelayClient(
         _hostSupportsRemoteInput.value = false
         _hostSupportsAdpcmAudio.value = false
         _hostSupportsH264.value = false
+        _hostSupportsVoiceTargets.value = false
+        _macActiveTarget.value = MacActiveTarget.Unknown
         _fps.value = 0
         _rttMs.value = null
     }
@@ -566,14 +591,33 @@ class SkydiveRelayClient(
         resetStreamMetrics()
     }
 
-    fun sendPttStart() {
+    fun sendPttStart(target: String = "skydive", autoSubmit: Boolean = true) {
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return
         val payload = JSONObject().apply {
             put("type", "ptt_start")
+            put("target", target)
+            put("autoSubmit", autoSubmit)
             if (authToken.isNotEmpty()) put("token", authToken)
         }
         ws.send(payload.toString())
+    }
+
+    fun sendVoiceText(target: String, text: String, submit: Boolean) {
+        val ws = webSocket ?: return
+        if (_status.value != ConnectionStatus.CONNECTED || text.isEmpty()) return
+        if (_hostSupportsVoiceTargets.value) {
+            val payload = JSONObject().apply {
+                put("type", "voice_text")
+                put("target", target)
+                put("text", text)
+                put("submit", submit)
+                if (authToken.isNotEmpty()) put("token", authToken)
+            }
+            ws.send(payload.toString())
+        } else {
+            sendRemoteText(text, submit)
+        }
     }
 
     fun sendPttAudioPacket(packetWithHeader0x03: ByteArray) {

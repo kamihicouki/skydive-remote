@@ -10,6 +10,8 @@ import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
+import jp.solutus.skydiveremote.voice.MacActiveTarget
+import jp.solutus.skydiveremote.voice.VoiceTarget
 import kotlinx.coroutines.flow.StateFlow
 
 class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(application) {
@@ -34,6 +36,10 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val tokenText: StateFlow<String> = repository.tokenText
     val reconnectAttempt: StateFlow<Int> = repository.reconnectAttempt
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
+    val selectedVoiceTarget: StateFlow<VoiceTarget> = repository.selectedVoiceTarget
+    val voiceAutoSubmit: StateFlow<Boolean> = repository.voiceAutoSubmit
+    val macActiveTarget: StateFlow<MacActiveTarget> = repository.macActiveTarget
+    val sttPartialText: StateFlow<String> = repository.sttPartialText
     val followMode: StateFlow<FollowMode> = repository.followMode
     val isRemoteTouchEnabled: StateFlow<Boolean> = repository.isRemoteTouchEnabled
     val streamQualityMode: StateFlow<StreamQualityMode> = repository.streamQualityMode
@@ -50,6 +56,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun deleteProfile(profileId: String) = repository.deleteProfile(profileId)
     fun connect(endpointOverride: String? = null) = repository.connect(endpointOverride)
     fun disconnect() = repository.disconnect()
+    fun selectVoiceTarget(target: VoiceTarget) = repository.selectVoiceTarget(target)
+    fun toggleVoiceAutoSubmit() = repository.toggleVoiceAutoSubmit()
     fun onPttPressed() = repository.onPttPressed()
     fun onPttReleased() = repository.onPttReleased()
     fun cycleFollowMode() { repository.cycleFollowMode() }

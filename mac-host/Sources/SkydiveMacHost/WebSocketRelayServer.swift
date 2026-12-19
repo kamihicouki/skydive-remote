@@ -38,9 +38,10 @@ final class WebSocketRelayServer {
         }
     }
 
-    var onPttStarted: (() -> Void)?
+    var onPttStarted: ((VoiceTargetMode) -> Void)?
     var onPttAudioPacket: ((Data) -> Void)?
     var onPttReleased: (() -> Void)?
+    var onVoiceTextRequested: ((VoiceTargetMode, String, Bool) -> Void)?
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
     var onRemoteInputRequested: ((RemoteInputCommand) -> Void)?
     var onPresetRequested: ((StreamPreset) -> Void)?
@@ -56,6 +57,7 @@ final class WebSocketRelayServer {
     private let authToken: String?
     private let annotationDetectionEnabled: Bool
     private var latestActiveAnnotationPayload: [String: Any]?
+    private var latestActiveTargetPayload: [String: Any]?
 
     private let audioCodecLock = NSLock()
     private let systemAdpcmEncoder = ImaAdpcmCodec.Encoder()
@@ -147,6 +149,7 @@ final class WebSocketRelayServer {
         let active = Array(clients.values)
         clients.removeAll()
         latestActiveAnnotationPayload = nil
+        latestActiveTargetPayload = nil
         clientsLock.unlock()
         for session in active {
             session.connection.cancel()
@@ -272,6 +275,26 @@ final class WebSocketRelayServer {
         }
     }
 
+    func broadcastActiveTarget(payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        clientsLock.lock()
+        latestActiveTargetPayload = payload
+        let activeSessions = clients.values.filter(\.isAuthenticated)
+        clientsLock.unlock()
+        guard !activeSessions.isEmpty else { return }
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
+        for session in activeSessions {
+            session.connection.send(
+                content: data,
+                contentContext: context,
+                isComplete: true,
+                completion: .idempotent
+            )
+        }
+    }
+
     func broadcastAnnotation(payload: [String: Any], isActive: Bool) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         clientsLock.lock()
@@ -354,7 +377,8 @@ final class WebSocketRelayServer {
             "adaptive_v1",
             "adpcm_audio_v1",
             "h264_v1",
-            "dynamic_mic_v1"
+            "dynamic_mic_v1",
+            "voice_targets_v1"
         ]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
@@ -370,6 +394,7 @@ final class WebSocketRelayServer {
 
         if session.isAuthenticated {
             sendLatestActiveAnnotationIfPresent(to: session)
+            sendLatestActiveTargetIfPresent(to: session)
         }
     }
 
@@ -379,6 +404,15 @@ final class WebSocketRelayServer {
         clientsLock.unlock()
         if let activeAnnotation = activeAnnotation {
             sendJSON(activeAnnotation, to: session)
+        }
+    }
+
+    private func sendLatestActiveTargetIfPresent(to session: ClientSession) {
+        clientsLock.lock()
+        let activeTarget = latestActiveTargetPayload
+        clientsLock.unlock()
+        if let activeTarget = activeTarget {
+            sendJSON(activeTarget, to: session)
         }
     }
 
@@ -446,7 +480,7 @@ final class WebSocketRelayServer {
         switch packetType {
         case 0x03:
             if data.count > 1 {
-                onPttStarted?()
+                onPttStarted?(.skydive)
                 let pcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
                 onPttAudioPacket?(pcmPayload)
             }
@@ -458,7 +492,7 @@ final class WebSocketRelayServer {
                 let decodedPcm = pttAdpcmDecoder.decodeToPcmS16LE(adpcmPayload: adpcmPayload)
                 audioCodecLock.unlock()
                 if !decodedPcm.isEmpty {
-                    onPttStarted?()
+                    onPttStarted?(.skydive)
                     onPttAudioPacket?(decodedPcm)
                 }
             }
@@ -499,6 +533,7 @@ final class WebSocketRelayServer {
                     if !wasAuthenticated {
                         onKeyframeRequested?()
                         sendLatestActiveAnnotationIfPresent(to: session)
+                        sendLatestActiveTargetIfPresent(to: session)
                         notifyAuthenticatedClientCount()
                         print("[Server] クライアント認証成功: \(session.connection.endpoint)")
                     }
@@ -518,6 +553,7 @@ final class WebSocketRelayServer {
                 session.isAuthenticated = true
                 onKeyframeRequested?()
                 sendLatestActiveAnnotationIfPresent(to: session)
+                sendLatestActiveTargetIfPresent(to: session)
                 notifyAuthenticatedClientCount()
             } else {
                 rejectUnauthenticated(session, message: "認証トークンが必要です")
@@ -547,7 +583,15 @@ final class WebSocketRelayServer {
             onKeyframeRequested?()
 
         case "ptt_start":
-            onPttStarted?()
+            let target = VoiceTargetMode.from(wireValue: json["target"] as? String)
+            onPttStarted?(target)
+
+        case "voice_text":
+            if let text = json["text"] as? String, !text.isEmpty {
+                let target = VoiceTargetMode.from(wireValue: json["target"] as? String)
+                let submit = (json["submit"] as? Bool) ?? true
+                onVoiceTextRequested?(target, text, submit)
+            }
 
         default:
             break

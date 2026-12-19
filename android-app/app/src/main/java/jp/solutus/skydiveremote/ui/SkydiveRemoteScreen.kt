@@ -27,11 +27,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.SettingsEthernet
+import androidx.compose.material.icons.filled.Stars
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.VolumeOff
@@ -64,12 +69,17 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
+import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
+import jp.solutus.skydiveremote.voice.MacActiveTarget
+import jp.solutus.skydiveremote.voice.VoiceTarget
+import jp.solutus.skydiveremote.voice.VoiceTargetRouter
 import kotlinx.coroutines.delay
 
 @Composable
@@ -92,6 +102,10 @@ fun SkydiveRemoteScreen(
     val tokenText by viewModel.tokenText.collectAsState()
     val reconnectAttempt by viewModel.reconnectAttempt.collectAsState()
     val isPttHeld by viewModel.isPttHeld.collectAsState()
+    val selectedVoiceTarget by viewModel.selectedVoiceTarget.collectAsState()
+    val voiceAutoSubmit by viewModel.voiceAutoSubmit.collectAsState()
+    val macActiveTarget by viewModel.macActiveTarget.collectAsState()
+    val sttPartialText by viewModel.sttPartialText.collectAsState()
     val followMode by viewModel.followMode.collectAsState()
     val isRemoteTouchEnabled by viewModel.isRemoteTouchEnabled.collectAsState()
     val streamQualityMode by viewModel.streamQualityMode.collectAsState()
@@ -252,9 +266,21 @@ fun SkydiveRemoteScreen(
                 hasMicPermission = hasMicPermission,
                 isPttHeld = isPttHeld,
                 micLevel = micLevel,
+                selectedVoiceTarget = selectedVoiceTarget,
+                voiceAutoSubmit = voiceAutoSubmit,
+                macActiveTarget = macActiveTarget,
+                sttPartialText = sttPartialText,
                 followLabel = if (isFollowingAnnotation) "注釈追従中" else followMode.buttonLabel,
                 followActive = followMode.isEnabled,
                 followHighlighted = isFollowingAnnotation,
+                onSelectVoiceTarget = { target ->
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.selectVoiceTarget(target)
+                },
+                onToggleVoiceAutoSubmit = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleVoiceAutoSubmit()
+                },
                 onCycleFollowMode = {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     viewModel.cycleFollowMode()
@@ -283,12 +309,12 @@ fun SkydiveRemoteScreen(
             ) {
                 viewportContent(
                     Modifier
-                        .weight(0.62f)
+                        .weight(0.58f)
                         .fillMaxHeight()
                 )
                 controlContent(
                     Modifier
-                        .weight(0.38f)
+                        .weight(0.42f)
                         .fillMaxHeight()
                 )
             }
@@ -296,14 +322,14 @@ fun SkydiveRemoteScreen(
             viewportContent(
                 Modifier
                     .fillMaxWidth()
-                    .weight(0.58f)
+                    .weight(0.50f)
                     .padding(horizontal = 8.dp, vertical = 2.dp)
             )
             controlContent(
                 Modifier
                     .fillMaxWidth()
-                    .weight(0.42f)
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .weight(0.50f)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
             )
         }
     }
@@ -463,9 +489,15 @@ private fun RemoteControlsPanel(
     hasMicPermission: Boolean,
     isPttHeld: Boolean,
     micLevel: Float,
+    selectedVoiceTarget: VoiceTarget,
+    voiceAutoSubmit: Boolean,
+    macActiveTarget: MacActiveTarget,
+    sttPartialText: String,
     followLabel: String,
     followActive: Boolean,
     followHighlighted: Boolean,
+    onSelectVoiceTarget: (VoiceTarget) -> Unit,
+    onToggleVoiceAutoSubmit: () -> Unit,
     onCycleFollowMode: () -> Unit,
     onToggleSkydive: () -> Unit,
     onEmergencyStop: () -> Unit,
@@ -474,10 +506,16 @@ private fun RemoteControlsPanel(
     onPttEnd: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val effectiveRoute = remember(selectedVoiceTarget, macActiveTarget) {
+        VoiceTargetRouter.resolve(selectedVoiceTarget, macActiveTarget)
+    }
+    val activeAccent = voiceTargetAccentColor(selectedVoiceTarget)
+
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
+        // 1. Quick Mac action row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -508,11 +546,11 @@ private fun RemoteControlsPanel(
                     disabledContainerColor = Color(0xFF1F171A),
                     disabledContentColor = TextMuted
                 ),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .weight(0.85f)
-                    .height(44.dp)
+                    .height(40.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Stop,
@@ -524,20 +562,100 @@ private fun RemoteControlsPanel(
             }
         }
 
+        // 2. Live Mac frontmost indicator + Enter auto-submit toggle
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (isConnected) activeAccent else TextMuted)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                val frontLabel = if (!isConnected) {
+                    "音声入力先を選択"
+                } else {
+                    "Mac前面: ${macActiveTarget.displayAppName}"
+                }
+                Text(
+                    text = frontLabel,
+                    color = TextMuted,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            val enterBg = if (voiceAutoSubmit) Color(0xFF064E3B) else CardDark
+            val enterBorder = if (voiceAutoSubmit) ActiveGreen.copy(alpha = 0.65f) else BorderDark
+            val enterText = if (voiceAutoSubmit) Color(0xFF6EE7B7) else TextMuted
+            Surface(
+                color = enterBg,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .border(1.dp, enterBorder, RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onToggleVoiceAutoSubmit)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardReturn,
+                        contentDescription = null,
+                        tint = enterText,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (voiceAutoSubmit) "Enter送信 ON" else "Enter送信 OFF",
+                        color = enterText,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // 3. Plan A: High-visibility 4-column Target Chips
+        VoiceTargetSelectorRow(
+            selectedTarget = selectedVoiceTarget,
+            onSelect = onSelectVoiceTarget,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        // 4. Mic level meter
         LinearProgressIndicator(
             progress = { if (isPttHeld) micLevel else 0f },
-            color = ActiveGreen,
+            color = if (isPttHeld) ActiveGreen else activeAccent,
             trackColor = CardDark,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
+                .height(5.dp)
                 .clip(RoundedCornerShape(4.dp))
         )
 
+        // 5. Large Push-to-Talk pad
         PushToTalkPad(
             isConnected = isConnected,
             hasMicPermission = hasMicPermission,
             isPttHeld = isPttHeld,
+            selectedTarget = selectedVoiceTarget,
+            effectiveRoute = effectiveRoute,
+            sttPartialText = sttPartialText,
             onRequestMicPermission = onRequestMicPermission,
             onPressStart = onPttStart,
             onPressEnd = onPttEnd,
@@ -545,6 +663,80 @@ private fun RemoteControlsPanel(
                 .fillMaxWidth()
                 .weight(1f)
         )
+    }
+}
+
+private fun voiceTargetAccentColor(target: VoiceTarget): Color = when (target) {
+    VoiceTarget.AUTO -> ActiveGreen
+    VoiceTarget.SKYDIVE -> AccentBlue
+    VoiceTarget.ANTIGRAVITY -> AnnotationAmber
+    VoiceTarget.GEMINI -> Color(0xFFA78BFA)
+}
+
+private fun voiceTargetIcon(target: VoiceTarget): ImageVector = when (target) {
+    VoiceTarget.AUTO -> Icons.Default.AutoAwesome
+    VoiceTarget.SKYDIVE -> Icons.Default.GraphicEq
+    VoiceTarget.ANTIGRAVITY -> Icons.Default.RocketLaunch
+    VoiceTarget.GEMINI -> Icons.Default.Stars
+}
+
+@Composable
+private fun VoiceTargetSelectorRow(
+    selectedTarget: VoiceTarget,
+    onSelect: (VoiceTarget) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        VoiceTarget.entries.forEach { target ->
+            val selected = target == selectedTarget
+            val accent = voiceTargetAccentColor(target)
+            val containerColor by animateColorAsState(
+                targetValue = if (selected) accent.copy(alpha = 0.22f) else CardDark,
+                label = "chip_bg_${target.wireKey}"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (selected) accent else BorderDark,
+                label = "chip_border_${target.wireKey}"
+            )
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(containerColor)
+                    .border(
+                        width = if (selected) 1.8.dp else 1.dp,
+                        color = borderColor,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    .clickable { onSelect(target) }
+                    .padding(horizontal = 4.dp, vertical = 5.dp)
+            ) {
+                Icon(
+                    imageVector = voiceTargetIcon(target),
+                    contentDescription = target.label,
+                    tint = if (selected) accent else Color(0xFFD1D5DB),
+                    modifier = Modifier.size(19.dp)
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = target.label,
+                    color = if (selected) Color.White else Color(0xFFE5E7EB),
+                    fontSize = 11.5.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
     }
 }
 
@@ -578,9 +770,9 @@ private fun QuickActionButton(
             disabledContainerColor = Color(0xFF151A24),
             disabledContentColor = TextMuted
         ),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
         shape = RoundedCornerShape(12.dp),
-        modifier = modifier.height(44.dp)
+        modifier = modifier.height(40.dp)
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
         Spacer(modifier = Modifier.width(4.dp))
@@ -593,6 +785,9 @@ private fun PushToTalkPad(
     isConnected: Boolean,
     hasMicPermission: Boolean,
     isPttHeld: Boolean,
+    selectedTarget: VoiceTarget,
+    effectiveRoute: EffectiveVoiceRoute,
+    sttPartialText: String,
     onRequestMicPermission: () -> Unit,
     onPressStart: () -> Unit,
     onPressEnd: () -> Unit,
@@ -611,11 +806,23 @@ private fun PushToTalkPad(
         }
     }
 
+    val idleTop = when (selectedTarget) {
+        VoiceTarget.ANTIGRAVITY -> Color(0xFFB45309)
+        VoiceTarget.GEMINI -> Color(0xFF6D28D9)
+        else -> Color(0xFF1D4ED8)
+    }
+    val idleBottom = when (selectedTarget) {
+        VoiceTarget.ANTIGRAVITY -> Color(0xFF78350F)
+        VoiceTarget.GEMINI -> Color(0xFF4C1D95)
+        else -> Color(0xFF1E3A8A)
+    }
+    val idleBorder = voiceTargetAccentColor(selectedTarget).copy(alpha = 0.55f)
+
     val bgTop by animateColorAsState(
         targetValue = when {
             !hasMicPermission || !isConnected -> Color(0xFF1F2937)
             isPttHeld -> Color(0xFF059669)
-            else -> Color(0xFF1D4ED8)
+            else -> idleTop
         },
         label = "ptt_top"
     )
@@ -623,10 +830,44 @@ private fun PushToTalkPad(
         targetValue = when {
             !hasMicPermission || !isConnected -> Color(0xFF111827)
             isPttHeld -> Color(0xFF047857)
-            else -> Color(0xFF1E3A8A)
+            else -> idleBottom
         },
         label = "ptt_bottom"
     )
+
+    val routeBadgeText = when (effectiveRoute) {
+        is EffectiveVoiceRoute.SkydiveAudio -> if (effectiveRoute.willAutoOpenSkydive) {
+            "⌃Space 自動起動 + 仮想マイク"
+        } else {
+            "仮想マイク直結 (BlackHole)"
+        }
+
+        is EffectiveVoiceRoute.TextDictation -> "音声認識 → ${effectiveRoute.displayTargetName} へ入力"
+    }
+
+    val mainLabel = when {
+        !hasMicPermission -> "タップしてマイク権限を許可"
+        !isConnected -> "MacBookに接続すると通話できます"
+        isPttHeld -> when (effectiveRoute) {
+            is EffectiveVoiceRoute.SkydiveAudio -> "Skydive へ音声送信中..."
+            is EffectiveVoiceRoute.TextDictation -> "${effectiveRoute.displayTargetName} へ音声認識中..."
+        }
+        else -> when (effectiveRoute) {
+            is EffectiveVoiceRoute.SkydiveAudio -> "Skydive に話す (HOLD TO TALK)"
+            is EffectiveVoiceRoute.TextDictation -> "${effectiveRoute.displayTargetName} に音声入力 (HOLD)"
+        }
+    }
+
+    val subLabel = when {
+        isPttHeld && effectiveRoute is EffectiveVoiceRoute.TextDictation && sttPartialText.isNotBlank() ->
+            "「$sttPartialText」"
+        isPttHeld && effectiveRoute is EffectiveVoiceRoute.TextDictation ->
+            "話し終えて指を離すとテキスト送信します"
+        isPttHeld ->
+            "指を離すと即座にマイク送信を停止します"
+        else ->
+            "押している間だけ入力 · 離すと自動で元に戻ります"
+    }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -634,8 +875,8 @@ private fun PushToTalkPad(
             .clip(RoundedCornerShape(22.dp))
             .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
             .border(
-                width = if (isPttHeld) 2.5.dp else 1.dp,
-                color = if (isPttHeld) Color(0xFF6EE7B7) else AccentBlue.copy(alpha = 0.45f),
+                width = if (isPttHeld) 2.5.dp else 1.2.dp,
+                color = if (isPttHeld) Color(0xFF6EE7B7) else idleBorder,
                 shape = RoundedCornerShape(22.dp)
             )
             .pointerInput(Unit) {
@@ -665,44 +906,55 @@ private fun PushToTalkPad(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(16.dp)
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            if (isConnected && hasMicPermission) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.26f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = routeBadgeText,
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(50.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = if (isPttHeld) 0.24f else 0.12f))
+                    .background(Color.White.copy(alpha = if (isPttHeld) 0.24f else 0.14f))
             ) {
                 Icon(
                     imageVector = Icons.Default.Mic,
                     contentDescription = "Push to Talk",
                     tint = Color.White,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            val mainLabel = when {
-                !hasMicPermission -> "タップしてマイク権限を許可"
-                !isConnected -> "MacBookに接続すると通話できます"
-                isPttHeld -> "Skydive へ音声送信中..."
-                else -> "押している間だけ話す (HOLD TO TALK)"
-            }
+            Spacer(modifier = Modifier.height(7.dp))
             Text(
                 text = mainLabel,
                 color = Color.White,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = if (isPttHeld) {
-                    "指を離すと即座にマイク送信を停止します"
-                } else {
-                    "離している間は周囲の音声はMacへ送られません"
-                },
-                color = Color.White.copy(alpha = 0.75f),
-                fontSize = 11.sp
+                text = subLabel,
+                color = Color.White.copy(alpha = 0.82f),
+                fontSize = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
             )
         }
     }
