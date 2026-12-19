@@ -12,6 +12,11 @@ final class DynamicInputDeviceSwitcher {
         let inputChannels: UInt32
     }
 
+    struct ActivationOutcome {
+        let isVirtualMicActive: Bool
+        let didSwitchJustNow: Bool
+    }
+
     var onStateChanged: ((Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "jp.solutus.skydive.mic-switch", qos: .userInteractive)
@@ -64,7 +69,68 @@ final class DynamicInputDeviceSwitcher {
         }
     }
 
-    /// Call on `ptt_start` or first PTT audio frame from Android.
+    /// Synchronously switches macOS default audio input to the virtual microphone (`BlackHole 2ch`)
+    /// BEFORE Skydive unmutes its microphone, eliminating the race where Skydive binds to the built-in mic.
+    @discardableResult
+    func activateForPttSync() -> ActivationOutcome {
+        var outcome = ActivationOutcome(isVirtualMicActive: false, didSwitchJustNow: false)
+        var shouldNotify = false
+
+        queue.sync {
+            guard self.enabled else {
+                if let vid = self.resolveVirtualInputDeviceLocked(),
+                   let cur = Self.getDefaultInputDeviceID() {
+                    outcome = ActivationOutcome(isVirtualMicActive: cur == vid, didSwitchJustNow: false)
+                }
+                return
+            }
+            guard let virtualID = self.resolveVirtualInputDeviceLocked(),
+                  let currentDefaultID = Self.getDefaultInputDeviceID() else {
+                return
+            }
+
+            let action = self.policy.onPttActivated(
+                currentDefaultInputID: currentDefaultID,
+                virtualInputID: virtualID
+            )
+            switch action {
+            case .switchToDevice(let targetID):
+                self.restoreWorkItem?.cancel()
+                self.restoreWorkItem = nil
+                let prevName = Self.deviceName(for: currentDefaultID)
+                let nextName = Self.deviceName(for: targetID)
+                if Self.setDefaultInputDeviceID(targetID) {
+                    print("[MicSwitch] PTT 開始: デフォルト入力を '\(prevName)' -> '\(nextName)' へ同期切替完了")
+                    outcome = ActivationOutcome(isVirtualMicActive: true, didSwitchJustNow: true)
+                    shouldNotify = true
+                } else {
+                    _ = self.policy.onForceRestore()
+                    print("[MicSwitch] 警告: デフォルト入力の切替に失敗しました (target=\(targetID))")
+                }
+
+            case .cancelPendingRestore:
+                self.restoreWorkItem?.cancel()
+                self.restoreWorkItem = nil
+                outcome = ActivationOutcome(isVirtualMicActive: true, didSwitchJustNow: false)
+
+            case .none:
+                outcome = ActivationOutcome(
+                    isVirtualMicActive: (currentDefaultID == virtualID) || self.policy.isSwitched,
+                    didSwitchJustNow: false
+                )
+
+            case .scheduleRestore, .restoreToDevice:
+                break
+            }
+        }
+
+        if shouldNotify {
+            notifyStateChanged()
+        }
+        return outcome
+    }
+
+    /// Async wrapper for non-blocking callers (e.g. incoming audio packets already mid-session).
     func activateForPtt() {
         queue.async { [weak self] in
             guard let self = self, self.enabled else { return }

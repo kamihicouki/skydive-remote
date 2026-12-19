@@ -49,12 +49,73 @@ class AnnotationFollowControllerTest {
         )
 
         assertEquals(FocusTarget.ANNOTATION, cam.focusTarget)
-        assertFalse(cam.manualGestureEnabled)
+        assertTrue(cam.manualGestureEnabled)
+        assertFalse(cam.isManualOverrideActive)
         assertTrue("Expected close-up zoom >= 2.1f, got ${cam.targetScale}", cam.targetScale >= 2.1f)
-        // Annotation is on the right (x=0.80 > 0.5) and upper half (y=0.30 < 0.5),
-        // so camera pans left (negative X) and down (positive Y).
         assertTrue(cam.targetOffsetX < 0f)
         assertTrue(cam.targetOffsetY > 0f)
+    }
+
+    @Test
+    fun manualZoomOverridesFollowModeUpTo6xAndResetsCleanly() {
+        val zoomedCam = ViewportTransformCalculator.compute(
+            containerWidth = 400f,
+            containerHeight = 450f,
+            bitmapWidth = 1280f,
+            bitmapHeight = 800f,
+            followMode = FollowMode.ANNOTATION_AND_CURSOR,
+            cursorX = 0.15f,
+            cursorY = 0.50f,
+            annotation = AnnotationState.Inactive,
+            nowMs = 10_000L,
+            manualScale = 4.5f,
+            manualOffsetX = -220f,
+            manualOffsetY = 90f
+        )
+
+        assertTrue(zoomedCam.manualGestureEnabled)
+        assertTrue(zoomedCam.isManualOverrideActive)
+        assertEquals(4.5f, zoomedCam.targetScale, 0.001f)
+        assertEquals(-220f, zoomedCam.targetOffsetX, 0.01f)
+
+        // Stepped double-tap zoom cycles 1.0x -> >=2.4x -> 4.0x -> 1.0x
+        val step1 = ViewportTransformCalculator.nextZoomStep(
+            currentManualScale = 1.0f,
+            currentEffectiveScale = 1.8f,
+            focusNormX = 0.75f,
+            focusNormY = 0.25f,
+            containerWidth = 400f,
+            containerHeight = 450f,
+            drawnWidth = 400f,
+            drawnHeight = 250f
+        )
+        assertTrue(step1.first >= 2.4f)
+        assertTrue("Focusing right half (0.75) shifts offset negative", step1.second < 0f)
+
+        val step2 = ViewportTransformCalculator.nextZoomStep(
+            currentManualScale = step1.first,
+            currentEffectiveScale = step1.first,
+            focusNormX = 0.75f,
+            focusNormY = 0.25f,
+            containerWidth = 400f,
+            containerHeight = 450f,
+            drawnWidth = 400f,
+            drawnHeight = 250f
+        )
+        assertEquals(4.0f, step2.first, 0.001f)
+
+        val stepReset = ViewportTransformCalculator.nextZoomStep(
+            currentManualScale = step2.first,
+            currentEffectiveScale = step2.first,
+            focusNormX = 0.5f,
+            focusNormY = 0.5f,
+            containerWidth = 400f,
+            containerHeight = 450f,
+            drawnWidth = 400f,
+            drawnHeight = 250f
+        )
+        assertEquals(1.0f, stepReset.first, 0.001f)
+        assertEquals(0f, stepReset.second, 0.001f)
     }
 
     @Test
@@ -77,12 +138,11 @@ class AnnotationFollowControllerTest {
             cursorX = 0.15f,
             cursorY = 0.50f,
             annotation = staleAnn,
-            nowMs = 10_000L // 9s > 6.5s staleness timeout
+            nowMs = 10_000L
         )
 
         assertEquals(FocusTarget.CURSOR, cam.focusTarget)
         assertEquals(cam.heightFitScale, cam.targetScale, 0.001f)
-        // Cursor is on the left (x=0.15 < 0.5), so camera pans right (positive X)
         assertTrue(cam.targetOffsetX > 0f)
     }
 
@@ -104,7 +164,6 @@ class AnnotationFollowControllerTest {
         assertEquals(FocusTarget.NONE, idleCam.focusTarget)
         assertTrue(idleCam.manualGestureEnabled)
         assertEquals(1.0f, idleCam.targetScale, 0.001f)
-        // Bottom-edge alignment: (450 - 250) / 2 = +100
         assertEquals(100f, idleCam.targetOffsetY, 0.01f)
 
         val activeCam = ViewportTransformCalculator.compute(
@@ -127,7 +186,8 @@ class AnnotationFollowControllerTest {
         )
 
         assertEquals(FocusTarget.ANNOTATION, activeCam.focusTarget)
-        assertFalse(activeCam.manualGestureEnabled)
+        assertTrue(activeCam.manualGestureEnabled)
+        assertFalse(activeCam.isManualOverrideActive)
         assertTrue(activeCam.targetScale >= 2.1f)
         assertTrue(activeCam.targetOffsetX < 0f)
     }
@@ -156,7 +216,6 @@ class AnnotationFollowControllerTest {
         )
 
         assertEquals(FocusTarget.ANNOTATION, cam.focusTarget)
-        // Padded width = 0.74 * 1.30 = 0.962 -> maxFitW = 400 / (400 * 0.962) ~= 1.0395
         assertTrue("Wide annotation should zoom out below 1.2f to avoid horizontal clipping, got ${cam.targetScale}", cam.targetScale in 1.0f..1.2f)
     }
 }

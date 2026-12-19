@@ -18,6 +18,17 @@ jobs:
         run: swift build --package-path mac-host -c release
       - name: Run Mac Host Annotation Unit Tests
         run: swift test --package-path mac-host
+      - name: Package Mac Host App & DMG
+        run: |
+          bash scripts/build-mac-dmg.sh
+          ditto -c -k --sequesterRsrc --keepParent "dist/Skydive Remote.app" "dist/SkydiveRemote-MacApp.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skydive-remote-mac
+          path: |
+            dist/SkydiveRemote-*.dmg
+            dist/SkydiveRemote-MacApp.zip
+          if-no-files-found: error
 
   android-unit-test:
     runs-on: ubuntu-latest

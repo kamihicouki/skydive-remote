@@ -6,17 +6,37 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +45,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -32,6 +53,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -45,6 +67,7 @@ import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FocusTarget
 import jp.solutus.skydiveremote.tracking.FollowMode
 import jp.solutus.skydiveremote.tracking.ViewportTransformCalculator
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -55,6 +78,9 @@ internal fun MacDisplayViewport(
     nowMs: Long,
     isConnected: Boolean,
     isRemoteTouchEnabled: Boolean,
+    isViewportExpanded: Boolean,
+    onToggleViewportExpanded: () -> Unit,
+    onZoomDetailChanged: (Boolean) -> Unit,
     onRemoteClick: (normX: Float, normY: Float, rightButton: Boolean, clicks: Int) -> Unit,
     onRemoteScroll: (dx: Int, dy: Int, normX: Float?, normY: Float?) -> Unit
 ) {
@@ -88,8 +114,6 @@ internal fun MacDisplayViewport(
 
     val drawnW = camera.drawnWidth
     val drawnH = camera.drawnHeight
-    val heightFitScale = camera.heightFitScale
-    val manualEnabled = camera.manualGestureEnabled && !isRemoteTouchEnabled
 
     val animatedScale by animateFloatAsState(
         targetValue = camera.targetScale,
@@ -107,6 +131,17 @@ internal fun MacDisplayViewport(
         label = "offset_y"
     )
 
+    // Request 1920px high-detail capture from Mac Host whenever enlarged
+    val wantsHighDetail = isConnected && (isViewportExpanded || manualScale >= 1.65f)
+    LaunchedEffect(wantsHighDetail) {
+        onZoomDetailChanged(wantsHighDetail)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            onZoomDetailChanged(false)
+        }
+    }
+
     val latestScale by rememberUpdatedState(animatedScale)
     val latestOffsetX by rememberUpdatedState(animatedOffsetX)
     val latestOffsetY by rememberUpdatedState(animatedOffsetY)
@@ -114,6 +149,54 @@ internal fun MacDisplayViewport(
     val latestDrawnH by rememberUpdatedState(drawnH)
     val latestContainerW by rememberUpdatedState(containerW)
     val latestContainerH by rememberUpdatedState(containerH)
+
+    fun clampManualOffset(scale: Float, rawOffset: Offset): Offset {
+        if (scale <= 1.02f) return Offset.Zero
+        val maxPanX = ((latestDrawnW * scale - latestContainerW) / 2f).coerceAtLeast(0f)
+        val maxPanY = ((latestDrawnH * scale - latestContainerH) / 2f).coerceAtLeast(0f)
+        return Offset(
+            x = rawOffset.x.coerceIn(-maxPanX, maxPanX),
+            y = rawOffset.y.coerceIn(-maxPanY, maxPanY)
+        )
+    }
+
+    fun applyPinchAndPan(zoomFactor: Float, panDelta: Offset) {
+        val isZooming = abs(zoomFactor - 1f) > 0.004f
+        if (!isZooming && manualScale < 1.02f) {
+            return
+        }
+        val seedScale = if (manualScale >= 1.02f) manualScale else latestScale.coerceAtLeast(1f)
+        val seedOffset = if (manualScale >= 1.02f) manualOffset else Offset(latestOffsetX, latestOffsetY)
+        val nextScale = (seedScale * zoomFactor).coerceIn(
+            ViewportTransformCalculator.MIN_SCALE,
+            ViewportTransformCalculator.MAX_MANUAL_SCALE
+        )
+        if (nextScale < 1.03f) {
+            manualScale = 1f
+            manualOffset = Offset.Zero
+        } else {
+            manualScale = nextScale
+            manualOffset = clampManualOffset(nextScale, seedOffset + panDelta)
+        }
+    }
+
+    fun stepZoomByButton(zoomIn: Boolean) {
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val base = if (manualScale >= 1.02f) manualScale else latestScale.coerceAtLeast(1f)
+        val baseOffset = if (manualScale >= 1.02f) manualOffset else Offset(latestOffsetX, latestOffsetY)
+        val next = if (zoomIn) {
+            (if (base < 1.15f) 2.0f else base * 1.45f).coerceAtMost(ViewportTransformCalculator.MAX_MANUAL_SCALE)
+        } else {
+            base / 1.45f
+        }
+        if (next < 1.08f) {
+            manualScale = 1f
+            manualOffset = Offset.Zero
+        } else {
+            manualScale = next
+            manualOffset = clampManualOffset(next, baseOffset)
+        }
+    }
 
     fun mapTouchToNormalizedMacPoint(touchOffset: Offset): Offset? {
         val scale = latestScale.coerceAtLeast(0.1f)
@@ -141,7 +224,7 @@ internal fun MacDisplayViewport(
             .fillMaxSize()
             .clipToBounds()
             .onSizeChanged { containerSize = it }
-            .pointerInput(isRemoteTouchEnabled, isConnected, manualEnabled, drawnW, drawnH, containerSize) {
+            .pointerInput(isRemoteTouchEnabled, isConnected, drawnW, drawnH, containerSize) {
                 if (isRemoteTouchEnabled && isConnected) {
                     detectTapGestures(
                         onTap = { pos ->
@@ -162,49 +245,68 @@ internal fun MacDisplayViewport(
                     )
                 } else {
                     detectTapGestures(
-                        onDoubleTap = {
-                            if (manualEnabled) {
-                                manualScale = if (manualScale > 1.1f) 1f else heightFitScale.coerceAtLeast(1.8f)
-                                manualOffset = Offset.Zero
-                            }
+                        onDoubleTap = { tapPos ->
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            val pt = mapTouchToNormalizedMacPoint(tapPos) ?: Offset(0.5f, 0.5f)
+                            val (nextScale, nextOx, nextOy) = ViewportTransformCalculator.nextZoomStep(
+                                currentManualScale = manualScale,
+                                currentEffectiveScale = latestScale,
+                                focusNormX = pt.x,
+                                focusNormY = pt.y,
+                                containerWidth = latestContainerW,
+                                containerHeight = latestContainerH,
+                                drawnWidth = latestDrawnW,
+                                drawnHeight = latestDrawnH
+                            )
+                            manualScale = nextScale
+                            manualOffset = Offset(nextOx, nextOy)
                         }
                     )
                 }
             }
-            .pointerInput(isRemoteTouchEnabled, isConnected, manualEnabled, drawnW, drawnH, containerSize) {
+            .pointerInput(isRemoteTouchEnabled, isConnected, drawnW, drawnH, containerSize) {
                 if (isRemoteTouchEnabled && isConnected) {
-                    var anchorPoint: Offset? = null
-                    detectDragGestures(
-                        onDragStart = { startOffset ->
-                            anchorPoint = mapTouchToNormalizedMacPoint(startOffset)
-                        },
-                        onDragEnd = { anchorPoint = null },
-                        onDragCancel = { anchorPoint = null },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val scrollDx = (dragAmount.x * 1.4f).roundToInt()
-                            val scrollDy = (dragAmount.y * 1.4f).roundToInt()
-                            if (scrollDx != 0 || scrollDy != 0) {
-                                onRemoteScroll(scrollDx, scrollDy, anchorPoint?.x, anchorPoint?.y)
+                    // 1-finger drag = Remote Mac scroll; 2-finger pinch/drag = Local viewport zoom & pan
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val anchorPoint = mapTouchToNormalizedMacPoint(firstDown.position)
+                        var sawMultiTouch = false
+                        val touchSlop = viewConfiguration.touchSlop
+                        var passedSlop = false
+                        var totalSingleDelta = Offset.Zero
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                sawMultiTouch = true
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                applyPinchAndPan(zoom, pan)
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (!sawMultiTouch && pressed.size == 1) {
+                                val change = pressed[0]
+                                val delta = change.position - change.previousPosition
+                                if (delta != Offset.Zero) {
+                                    totalSingleDelta += delta
+                                    if (!passedSlop && totalSingleDelta.getDistance() > touchSlop) {
+                                        passedSlop = true
+                                    }
+                                    if (passedSlop) {
+                                        change.consume()
+                                        val scrollDx = (delta.x * 1.4f).roundToInt()
+                                        val scrollDy = (delta.y * 1.4f).roundToInt()
+                                        if (scrollDx != 0 || scrollDy != 0) {
+                                            onRemoteScroll(scrollDx, scrollDy, anchorPoint?.x, anchorPoint?.y)
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    )
-                } else if (manualEnabled) {
+                        } while (event.changes.any { it.pressed })
+                    }
+                } else {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        val newScale = (manualScale * zoom).coerceIn(1f, 4f)
-                        manualScale = newScale
-                        val newScaledW = drawnW * newScale
-                        val newScaledH = drawnH * newScale
-                        val newMaxX = ((newScaledW - containerW) / 2f).coerceAtLeast(0f)
-                        val newMaxY = ((newScaledH - containerH) / 2f).coerceAtLeast(0f)
-                        if (newScale <= 1.01f) {
-                            manualOffset = Offset.Zero
-                        } else {
-                            manualOffset = Offset(
-                                x = (manualOffset.x + pan.x).coerceIn(-newMaxX, newMaxX),
-                                y = (manualOffset.y + pan.y).coerceIn(-newMaxY, newMaxY)
-                            )
-                        }
+                        applyPinchAndPan(zoom, pan)
                     }
                 }
             }
@@ -228,7 +330,7 @@ internal fun MacDisplayViewport(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (camera.focusTarget != FocusTarget.NONE) {
+                if (camera.focusTarget != FocusTarget.NONE && !camera.isManualOverrideActive) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val cFit = minOf(size.width / bmpW, size.height / bmpH)
                         val cDrawnW = bmpW * cFit
@@ -282,9 +384,146 @@ internal fun MacDisplayViewport(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Mac側で `start-mac-host.command` を起動し、同じWi-Fi（またはTailscale IP）に接続してください。",
+                    text = "Mac側で Skydive Remote を起動し、同じWi-Fi（またはTailscale IP）に接続してください。",
                     color = TextMuted,
                     fontSize = 12.sp
+                )
+            }
+        }
+
+        // Top-Right Zoom & Fullscreen Expand Controls Overlay
+        ViewportZoomToolbar(
+            effectiveScale = animatedScale,
+            isManualZoomActive = camera.isManualOverrideActive,
+            isViewportExpanded = isViewportExpanded,
+            onZoomOut = { stepZoomByButton(zoomIn = false) },
+            onResetOrStepZoom = {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                if (camera.isManualOverrideActive) {
+                    manualScale = 1f
+                    manualOffset = Offset.Zero
+                } else {
+                    stepZoomByButton(zoomIn = true)
+                }
+            },
+            onZoomIn = { stepZoomByButton(zoomIn = true) },
+            onToggleExpanded = {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onToggleViewportExpanded()
+            },
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+        )
+    }
+}
+
+@Composable
+private fun ViewportZoomToolbar(
+    effectiveScale: Float,
+    isManualZoomActive: Boolean,
+    isViewportExpanded: Boolean,
+    onZoomOut: () -> Unit,
+    onResetOrStepZoom: () -> Unit,
+    onZoomIn: () -> Unit,
+    onToggleExpanded: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Zoom step controls pill
+        Surface(
+            color = Color(0xCC0F172A),
+            shape = RoundedCornerShape(50),
+            modifier = Modifier.border(
+                width = 1.dp,
+                color = if (isManualZoomActive) AccentBlue.copy(alpha = 0.7f) else BorderDark.copy(alpha = 0.8f),
+                shape = RoundedCornerShape(50)
+            )
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp)
+            ) {
+                if (isManualZoomActive || effectiveScale > 1.08f) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onZoomOut)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ZoomOut,
+                            contentDescription = "縮小",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                val scaleText = if (isManualZoomActive) {
+                    "%.1fx リセット".format(effectiveScale)
+                } else {
+                    "%.1fx".format(effectiveScale)
+                }
+                Text(
+                    text = scaleText,
+                    color = if (isManualZoomActive) Color(0xFF93C5FD) else TextPrimary.copy(alpha = 0.9f),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onResetOrStepZoom)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onZoomIn)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ZoomIn,
+                        contentDescription = "拡大",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+
+        // Fullscreen / Expand display toggle chip
+        val expandBg = if (isViewportExpanded) Color(0xDD1E3A8A) else Color(0xCC0F172A)
+        val expandBorder = if (isViewportExpanded) AccentBlue else BorderDark.copy(alpha = 0.85f)
+        Surface(
+            color = expandBg,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .border(1.dp, expandBorder, RoundedCornerShape(50))
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onToggleExpanded)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+            ) {
+                Icon(
+                    imageVector = if (isViewportExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                    contentDescription = if (isViewportExpanded) "標準表示に戻す" else "画面を拡大表示",
+                    tint = if (isViewportExpanded) Color(0xFF93C5FD) else TextPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (isViewportExpanded) " 縮小" else " 拡大",
+                    color = if (isViewportExpanded) Color.White else TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }

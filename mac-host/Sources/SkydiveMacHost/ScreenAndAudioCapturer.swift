@@ -15,6 +15,15 @@ struct StreamPreset: Equatable {
     let h264BitrateBps: Int
     let isAdaptive: Bool
 
+    /// High-DPI sharp detail preset automatically engaged while the Android user zooms into the display.
+    static let detail = StreamPreset(
+        name: "detail",
+        maxWidth: 1920,
+        fps: 18,
+        jpegQuality: 0.80,
+        h264BitrateBps: 3_600_000,
+        isAdaptive: false
+    )
     static let lan = StreamPreset(
         name: "lan",
         maxWidth: 1280,
@@ -46,6 +55,8 @@ struct StreamPreset: Equatable {
 
     static func from(mode: String) -> StreamPreset {
         switch mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "detail":
+            return .detail
         case "mobile":
             return .mobile
         case "auto":
@@ -63,6 +74,7 @@ struct StreamPreset: Equatable {
 /// - `FrameChangeDetector`: skips redundant encoding on static screens and sends 5-byte cursor-only updates (`0x05`)
 /// - `AdaptiveStreamController`: dynamically scales resolution, FPS, and bitrate from RTT & backpressure telemetry
 /// - `H264HardwareEncoder`: low-latency `VideoToolbox` Annex-B hardware video streaming (`0x06`)
+/// - `zoomDetailBoost`: temporarily boosts capture sharpness to 1920px while Android viewport is zoomed in
 /// - Automatic `SCStream` recovery across display sleep/wake and resolution changes
 final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideoFrame: ((_ jpegData: Data, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
@@ -76,7 +88,9 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var stream: SCStream?
     private(set) var activeDisplay: SCDisplay?
+    private var basePreset: StreamPreset = .auto
     private var currentPreset: StreamPreset = .auto
+    private var isZoomDetailBoosted: Bool = false
     private var requestedDisplayIndex: Int = 0
     private var isManuallyStopped: Bool = false
     private var recoveryTask: Task<Void, Never>?
@@ -100,7 +114,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.onH264Frame?(annexB, isKeyframe, cx, cy)
         }
         adaptiveController.onTierChanged = { [weak self] newTier in
-            guard let self = self, self.currentPreset.isAdaptive else { return }
+            guard let self = self, self.basePreset.isAdaptive, !self.isZoomDetailBoosted else { return }
             let updatedPreset = StreamPreset.fromTier(newTier, modeName: "auto", isAdaptive: true)
             print("[Adaptive] 回線状況に応じて配信品質を自動調整: \(newTier.name) (\(newTier.maxWidth)px @ \(newTier.fps)fps)")
             self.applyStreamPresetInternal(updatedPreset)
@@ -113,13 +127,14 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         recoveryTask?.cancel()
         recoveryTask = nil
         requestedDisplayIndex = displayIndex
-        currentPreset = preset
+        basePreset = preset
+        currentPreset = resolveEffectivePreset(base: preset, zoomBoost: isZoomDetailBoosted)
         adaptiveController.reset()
         frameChangeDetector.reset()
-        h264Encoder.updateBitrate(preset.h264BitrateBps)
+        h264Encoder.updateBitrate(currentPreset.h264BitrateBps)
         requestKeyframe()
 
-        return try await startCaptureInternal(displayIndex: displayIndex, preset: preset)
+        return try await startCaptureInternal(displayIndex: displayIndex, preset: currentPreset)
     }
 
     private func startCaptureInternal(displayIndex: Int, preset: StreamPreset) async throws -> SCDisplay {
@@ -162,7 +177,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func recordClientRtt(ms: Int) {
         guard ms > 0 else { return }
         videoQueue.async { [weak self] in
-            guard let self = self, self.currentPreset.isAdaptive else { return }
+            guard let self = self, self.basePreset.isAdaptive else { return }
             let now = ProcessInfo.processInfo.systemUptime
             self.adaptiveController.recordRtt(ms: ms, at: now)
         }
@@ -170,21 +185,39 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func recordBackpressureDrop() {
         videoQueue.async { [weak self] in
-            guard let self = self, self.currentPreset.isAdaptive else { return }
+            guard let self = self, self.basePreset.isAdaptive else { return }
             let now = ProcessInfo.processInfo.systemUptime
             self.adaptiveController.recordBackpressureDrop(at: now)
         }
     }
 
     func updatePreset(_ preset: StreamPreset) {
-        if preset.isAdaptive {
-            let tierPreset = StreamPreset.fromTier(adaptiveController.currentTier, modeName: "auto", isAdaptive: true)
-            guard tierPreset != currentPreset || !currentPreset.isAdaptive else { return }
-            applyStreamPresetInternal(tierPreset)
-        } else {
-            guard preset != currentPreset || currentPreset.isAdaptive else { return }
-            applyStreamPresetInternal(preset)
+        basePreset = preset
+        let effective = resolveEffectivePreset(base: preset, zoomBoost: isZoomDetailBoosted)
+        guard effective != currentPreset else { return }
+        applyStreamPresetInternal(effective)
+    }
+
+    /// Engages or releases temporary 1920px high-detail capture when Android user zooms into the display.
+    func setZoomDetailBoost(_ boosted: Bool) {
+        guard isZoomDetailBoosted != boosted else { return }
+        isZoomDetailBoosted = boosted
+        let effective = resolveEffectivePreset(base: basePreset, zoomBoost: boosted)
+        guard effective != currentPreset else {
+            requestKeyframe()
+            return
         }
+        applyStreamPresetInternal(effective)
+    }
+
+    private func resolveEffectivePreset(base: StreamPreset, zoomBoost: Bool) -> StreamPreset {
+        if zoomBoost && base.name != "mobile" {
+            return .detail
+        }
+        if base.isAdaptive {
+            return StreamPreset.fromTier(adaptiveController.currentTier, modeName: "auto", isAdaptive: true)
+        }
+        return base
     }
 
     private func applyStreamPresetInternal(_ preset: StreamPreset) {

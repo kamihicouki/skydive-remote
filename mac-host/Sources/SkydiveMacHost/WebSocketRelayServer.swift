@@ -17,7 +17,7 @@ enum RemoteInputCommand {
 /// - `0x01` (Mac -> Android): `[0x01][cursorX_u16_be][cursorY_u16_be][jpeg_bytes...]`
 /// - `0x02` (Mac -> Android): `[0x02][pcm_s16le_24khz_mono...]` (Legacy raw PCM system audio)
 /// - `0x03` (Android -> Mac): `[0x03][pcm_s16le_24khz_mono...]` (Legacy raw PCM PTT voice)
-/// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer immediately)
+/// - `0x04` (Android -> Mac): `[0x04]` (Push-to-Talk released; flush virtual mic buffer)
 /// - `0x05` (Mac -> Android): `[0x05][cursorX_u16_be][cursorY_u16_be]` (Static-screen 5-byte cursor update)
 /// - `0x06` (Mac -> Android): `[0x06][flags_u8][cursorX_u16_be][cursorY_u16_be][h264_annexB...]`
 /// - `0x07` (Mac -> Android): `[0x07][ima_adpcm_4byte_header][packed_nibbles...]` (4:1 compressed system audio)
@@ -31,6 +31,7 @@ final class WebSocketRelayServer {
         var supportsCursorOnly: Bool = false
         var prefersH264: Bool = false
         var prefersAdpcmAudio: Bool = false
+        var wantsZoomDetail: Bool = false
 
         init(connection: NWConnection, initiallyAuthenticated: Bool) {
             self.connection = connection
@@ -38,13 +39,14 @@ final class WebSocketRelayServer {
         }
     }
 
-    var onPttStarted: ((VoiceTargetMode) -> Void)?
+    var onPttStarted: ((VoiceTargetMode, Bool) -> Void)?
     var onPttAudioPacket: ((Data) -> Void)?
     var onPttReleased: (() -> Void)?
     var onVoiceTextRequested: ((VoiceTargetMode, String, Bool) -> Void)?
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
     var onRemoteInputRequested: ((RemoteInputCommand) -> Void)?
     var onPresetRequested: ((StreamPreset) -> Void)?
+    var onZoomDetailChanged: ((Bool) -> Void)?
     var onKeyframeRequested: (() -> Void)?
     var onClientRttReported: ((Int) -> Void)?
     var onBackpressureDrop: (() -> Void)?
@@ -154,6 +156,7 @@ final class WebSocketRelayServer {
         for session in active {
             session.connection.cancel()
         }
+        onZoomDetailChanged?(false)
         onClientCountChanged?(0)
     }
 
@@ -210,7 +213,6 @@ final class WebSocketRelayServer {
                 if session.isSendingVideo {
                     self?.onBackpressureDrop?()
                     if requestKeyframeOnDrop {
-                        // Dropped P-frame invalidates reference chain; schedule immediate IDR recovery
                         self?.onKeyframeRequested?()
                     }
                     return
@@ -354,9 +356,12 @@ final class WebSocketRelayServer {
     private func removeSession(_ id: UUID) {
         clientsLock.lock()
         let removed = clients.removeValue(forKey: id)
-        let remainingAuthCount = clients.values.filter(\.isAuthenticated).count
+        let authSessions = clients.values.filter(\.isAuthenticated)
+        let remainingAuthCount = authSessions.count
+        let anyZoomBoost = authSessions.contains(where: \.wantsZoomDetail)
         clientsLock.unlock()
         if removed != nil {
+            onZoomDetailChanged?(anyZoomBoost)
             if remainingAuthCount == 0 {
                 onPttReleased?()
             }
@@ -378,7 +383,9 @@ final class WebSocketRelayServer {
             "adpcm_audio_v1",
             "h264_v1",
             "dynamic_mic_v1",
-            "voice_targets_v1"
+            "voice_targets_v1",
+            "skydive_mic_ctrl_v1",
+            "zoom_detail_v1"
         ]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
@@ -480,7 +487,7 @@ final class WebSocketRelayServer {
         switch packetType {
         case 0x03:
             if data.count > 1 {
-                onPttStarted?(.skydive)
+                onPttStarted?(.skydive, true)
                 let pcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
                 onPttAudioPacket?(pcmPayload)
             }
@@ -492,7 +499,7 @@ final class WebSocketRelayServer {
                 let decodedPcm = pttAdpcmDecoder.decodeToPcmS16LE(adpcmPayload: adpcmPayload)
                 audioCodecLock.unlock()
                 if !decodedPcm.isEmpty {
-                    onPttStarted?(.skydive)
+                    onPttStarted?(.skydive, true)
                     onPttAudioPacket?(decodedPcm)
                 }
             }
@@ -584,7 +591,8 @@ final class WebSocketRelayServer {
 
         case "ptt_start":
             let target = VoiceTargetMode.from(wireValue: json["target"] as? String)
-            onPttStarted?(target)
+            let autoMute = (json["autoMute"] as? Bool) ?? true
+            onPttStarted?(target, autoMute)
 
         case "voice_text":
             if let text = json["text"] as? String, !text.isEmpty {
@@ -609,11 +617,16 @@ final class WebSocketRelayServer {
         if let codec = (json["videoCodec"] as? String)?.lowercased() {
             session.prefersH264 = (codec == "h264")
         }
+        if let zoomDetail = json["zoomDetail"] as? Bool {
+            session.wantsZoomDetail = zoomDetail
+        }
+        let anyZoomBoost = clients.values.contains(where: { $0.isAuthenticated && $0.wantsZoomDetail })
         clientsLock.unlock()
 
         if let mode = json["preset"] as? String {
             onPresetRequested?(StreamPreset.from(mode: mode))
         }
+        onZoomDetailChanged?(anyZoomBoost)
         onKeyframeRequested?()
     }
 

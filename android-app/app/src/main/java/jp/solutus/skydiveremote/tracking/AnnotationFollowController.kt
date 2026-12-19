@@ -81,17 +81,25 @@ data class ViewportCameraState(
     val targetOffsetX: Float,
     val targetOffsetY: Float,
     val focusTarget: FocusTarget,
-    val manualGestureEnabled: Boolean
+    val manualGestureEnabled: Boolean,
+    val isManualOverrideActive: Boolean = false
 )
 
 object ViewportTransformCalculator {
-    private const val MIN_SCALE = 1.0f
-    private const val MAX_AUTO_SCALE = 3.0f
-    private const val MAX_MANUAL_SCALE = 4.0f
+    const val MIN_SCALE = 1.0f
+    const val MAX_AUTO_SCALE = 3.0f
+    const val MAX_MANUAL_SCALE = 6.0f
+    private const val MANUAL_OVERRIDE_EPSILON = 1.02f
     private const val ANNOTATION_CLOSEUP_MIN_SCALE = 2.15f
     private const val ANNOTATION_PADDING_FACTOR = 1.30f
     private const val MIN_PADDED_FRACTION = 0.12f
 
+    /**
+     * Computes the target viewport camera scale and translation.
+     *
+     * Manual zoom (`manualScale > 1.02f` via pinch-to-zoom, `+` zoom button, or double-tap) works
+     * in EVERY [FollowMode], temporarily overriding automatic follow until reset back to `1.0f`.
+     */
     fun compute(
         containerWidth: Float,
         containerHeight: Float,
@@ -117,7 +125,7 @@ object ViewportTransformCalculator {
         val heightFitScale = (cH / drawnH).coerceIn(MIN_SCALE, MAX_AUTO_SCALE)
 
         val annotationActive = annotation.isFreshActive(nowMs)
-        val focusTarget = when (followMode) {
+        val autoFocusTarget = when (followMode) {
             FollowMode.ANNOTATION_AND_CURSOR ->
                 if (annotationActive) FocusTarget.ANNOTATION else FocusTarget.CURSOR
 
@@ -131,22 +139,29 @@ object ViewportTransformCalculator {
                 FocusTarget.NONE
         }
 
-        val targetScale = when (focusTarget) {
-            FocusTarget.ANNOTATION -> {
-                val desiredScale = maxOf(heightFitScale, ANNOTATION_CLOSEUP_MIN_SCALE)
-                    .coerceAtMost(MAX_AUTO_SCALE)
-                val paddedFracW = (annotation.width.coerceIn(0f, 1f) * ANNOTATION_PADDING_FACTOR)
-                    .coerceIn(MIN_PADDED_FRACTION, 1.0f)
-                val paddedFracH = (annotation.height.coerceIn(0f, 1f) * ANNOTATION_PADDING_FACTOR)
-                    .coerceIn(MIN_PADDED_FRACTION, 1.0f)
-                val maxFitW = cW / (drawnW * paddedFracW)
-                val maxFitH = cH / (drawnH * paddedFracH)
-                minOf(desiredScale, maxFitW, maxFitH).coerceIn(MIN_SCALE, MAX_AUTO_SCALE)
+        val clampedManualScale = manualScale.coerceIn(MIN_SCALE, MAX_MANUAL_SCALE)
+        val isManualZoomOverride = clampedManualScale >= MANUAL_OVERRIDE_EPSILON
+
+        val targetScale = if (isManualZoomOverride) {
+            clampedManualScale
+        } else {
+            when (autoFocusTarget) {
+                FocusTarget.ANNOTATION -> {
+                    val desiredScale = maxOf(heightFitScale, ANNOTATION_CLOSEUP_MIN_SCALE)
+                        .coerceAtMost(MAX_AUTO_SCALE)
+                    val paddedFracW = (annotation.width.coerceIn(0f, 1f) * ANNOTATION_PADDING_FACTOR)
+                        .coerceIn(MIN_PADDED_FRACTION, 1.0f)
+                    val paddedFracH = (annotation.height.coerceIn(0f, 1f) * ANNOTATION_PADDING_FACTOR)
+                        .coerceIn(MIN_PADDED_FRACTION, 1.0f)
+                    val maxFitW = cW / (drawnW * paddedFracW)
+                    val maxFitH = cH / (drawnH * paddedFracH)
+                    minOf(desiredScale, maxFitW, maxFitH).coerceIn(MIN_SCALE, MAX_AUTO_SCALE)
+                }
+
+                FocusTarget.CURSOR -> heightFitScale
+
+                FocusTarget.NONE -> MIN_SCALE
             }
-
-            FocusTarget.CURSOR -> heightFitScale
-
-            FocusTarget.NONE -> manualScale.coerceIn(MIN_SCALE, MAX_MANUAL_SCALE)
         }
 
         val scaledW = drawnW * targetScale
@@ -157,35 +172,44 @@ object ViewportTransformCalculator {
         val targetOffsetX: Float
         val targetOffsetY: Float
 
-        when (focusTarget) {
-            FocusTarget.ANNOTATION -> {
-                val ax = annotation.centerX.coerceIn(0f, 1f)
-                val ay = annotation.centerY.coerceIn(0f, 1f)
-                targetOffsetX = ((0.5f - ax) * scaledW).coerceIn(-maxPanX, maxPanX)
-                targetOffsetY = if (scaledH <= cH) {
-                    (cH - scaledH) / 2f
-                } else {
-                    ((0.5f - ay) * scaledH).coerceIn(-maxPanY, maxPanY)
-                }
+        if (isManualZoomOverride) {
+            targetOffsetX = manualOffsetX.coerceIn(-maxPanX, maxPanX)
+            targetOffsetY = if (scaledH <= cH) {
+                (cH - scaledH) / 2f
+            } else {
+                manualOffsetY.coerceIn(-maxPanY, maxPanY)
             }
-
-            FocusTarget.CURSOR -> {
-                val cx = cursorX.coerceIn(0f, 1f)
-                val cy = cursorY.coerceIn(0f, 1f)
-                targetOffsetX = ((0.5f - cx) * scaledW).coerceIn(-maxPanX, maxPanX)
-                targetOffsetY = if (scaledH <= cH) {
-                    (cH - scaledH) / 2f
-                } else {
-                    ((0.5f - cy) * scaledH).coerceIn(-maxPanY, maxPanY)
+        } else {
+            when (autoFocusTarget) {
+                FocusTarget.ANNOTATION -> {
+                    val ax = annotation.centerX.coerceIn(0f, 1f)
+                    val ay = annotation.centerY.coerceIn(0f, 1f)
+                    targetOffsetX = ((0.5f - ax) * scaledW).coerceIn(-maxPanX, maxPanX)
+                    targetOffsetY = if (scaledH <= cH) {
+                        (cH - scaledH) / 2f
+                    } else {
+                        ((0.5f - ay) * scaledH).coerceIn(-maxPanY, maxPanY)
+                    }
                 }
-            }
 
-            FocusTarget.NONE -> {
-                targetOffsetX = manualOffsetX.coerceIn(-maxPanX, maxPanX)
-                targetOffsetY = if (scaledH <= cH) {
-                    (cH - scaledH) / 2f
-                } else {
-                    manualOffsetY.coerceIn(-maxPanY, maxPanY)
+                FocusTarget.CURSOR -> {
+                    val cx = cursorX.coerceIn(0f, 1f)
+                    val cy = cursorY.coerceIn(0f, 1f)
+                    targetOffsetX = ((0.5f - cx) * scaledW).coerceIn(-maxPanX, maxPanX)
+                    targetOffsetY = if (scaledH <= cH) {
+                        (cH - scaledH) / 2f
+                    } else {
+                        ((0.5f - cy) * scaledH).coerceIn(-maxPanY, maxPanY)
+                    }
+                }
+
+                FocusTarget.NONE -> {
+                    targetOffsetX = 0f
+                    targetOffsetY = if (scaledH <= cH) {
+                        (cH - scaledH) / 2f
+                    } else {
+                        0f
+                    }
                 }
             }
         }
@@ -197,8 +221,48 @@ object ViewportTransformCalculator {
             targetScale = targetScale,
             targetOffsetX = targetOffsetX,
             targetOffsetY = targetOffsetY,
-            focusTarget = focusTarget,
-            manualGestureEnabled = (focusTarget == FocusTarget.NONE)
+            focusTarget = autoFocusTarget,
+            manualGestureEnabled = true,
+            isManualOverrideActive = isManualZoomOverride
         )
+    }
+
+    /**
+     * Cycles double-tap or button zoom steps (`1.0x -> 2.4x -> 4.0x -> 1.0x`), centering on a normalized
+     * display coordinate `(focusNormX, focusNormY)` when zooming in.
+     */
+    fun nextZoomStep(
+        currentManualScale: Float,
+        currentEffectiveScale: Float,
+        focusNormX: Float,
+        focusNormY: Float,
+        containerWidth: Float,
+        containerHeight: Float,
+        drawnWidth: Float,
+        drawnHeight: Float
+    ): Triple<Float, Float, Float> {
+        val nextScale = when {
+            currentManualScale < 1.05f -> maxOf(2.4f, (currentEffectiveScale * 1.35f).coerceAtMost(2.8f))
+            currentManualScale < 3.3f -> 4.0f
+            else -> 1.0f
+        }.coerceIn(MIN_SCALE, MAX_MANUAL_SCALE)
+
+        if (nextScale <= 1.02f) {
+            return Triple(1.0f, 0f, 0f)
+        }
+
+        val cW = containerWidth.coerceAtLeast(1f)
+        val cH = containerHeight.coerceAtLeast(1f)
+        val scaledW = drawnWidth.coerceAtLeast(1f) * nextScale
+        val scaledH = drawnHeight.coerceAtLeast(1f) * nextScale
+        val maxPanX = ((scaledW - cW) / 2f).coerceAtLeast(0f)
+        val maxPanY = ((scaledH - cH) / 2f).coerceAtLeast(0f)
+
+        val nx = focusNormX.coerceIn(0f, 1f)
+        val ny = focusNormY.coerceIn(0f, 1f)
+        val offsetX = ((0.5f - nx) * scaledW).coerceIn(-maxPanX, maxPanX)
+        val offsetY = if (scaledH <= cH) 0f else ((0.5f - ny) * scaledH).coerceIn(-maxPanY, maxPanY)
+
+        return Triple(nextScale, offsetX, offsetY)
     }
 }

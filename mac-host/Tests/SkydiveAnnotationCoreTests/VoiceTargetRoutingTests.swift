@@ -1,4 +1,5 @@
 import XCTest
+import CoreGraphics
 @testable import SkydiveAnnotationCore
 
 final class VoiceTargetRoutingTests: XCTestCase {
@@ -13,27 +14,63 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertEqual(VoiceTargetMode.from(wireValue: "unknown"), .skydive)
     }
 
-    func testClassifiesChatGPTSkydiveWindow() {
-        let snapshot = FrontmostAppSnapshot(
-            appName: "ChatGPT",
-            bundleIdentifier: "com.openai.chat",
-            windowTitle: "Skydive",
+    func testClassifiesDedicatedOpenAISkydiveProcessAndExcludesSkydiveRemoteSelf() {
+        XCTAssertTrue(VoiceTargetClassifier.isOpenAISkydiveApp(
+            appName: "Skydive",
+            bundleIdentifier: "com.openai.sky.dive"
+        ))
+        XCTAssertFalse(VoiceTargetClassifier.isOpenAISkydiveApp(
+            appName: "Skydive Remote",
+            bundleIdentifier: "jp.solutus.skydiveremote.machost"
+        ))
+        XCTAssertTrue(VoiceTargetClassifier.isSkydiveRemoteSelf(
+            appName: "Skydive Remote",
+            bundleIdentifier: "jp.solutus.skydiveremote.machost",
+            windowTitle: "Skydive Remote セットアップ"
+        ))
+
+        let skydiveSnapshot = FrontmostAppSnapshot(
+            appName: "Skydive",
+            bundleIdentifier: "com.openai.sky.dive",
+            windowTitle: "Skydive Launcher",
             hasFocusedTextInput: false,
-            skydiveWindowVisible: true
+            skydiveWindowVisible: true,
+            skydiveOverlayState: .activeComposer,
+            skydiveMicState: .unmuted
         )
-        let result = VoiceTargetClassifier.classify(snapshot: snapshot)
+        let result = VoiceTargetClassifier.classify(snapshot: skydiveSnapshot)
         XCTAssertEqual(result.resolvedTarget, "skydive")
         XCTAssertEqual(result.route, .skydiveAudio)
         XCTAssertTrue(result.skydiveVisible)
+        XCTAssertEqual(result.skydiveOverlayState, .activeComposer)
+        XCTAssertEqual(result.skydiveMicState, .unmuted)
     }
 
-    func testClassifiesAntigravityAsTextInjection() {
+    func testSkydiveRemoteSetupWindowWithTextFocusDoesNotHijackToTextInjection() {
+        let selfSnapshot = FrontmostAppSnapshot(
+            appName: "Skydive Remote",
+            bundleIdentifier: "jp.solutus.skydiveremote.machost",
+            windowTitle: "Skydive Remote セットアップ",
+            hasFocusedTextInput: true,
+            skydiveWindowVisible: false,
+            skydiveOverlayState: .hidden,
+            skydiveMicState: .muted
+        )
+        let result = VoiceTargetClassifier.classify(snapshot: selfSnapshot)
+        XCTAssertEqual(result.resolvedTarget, "skydive")
+        XCTAssertEqual(result.route, .skydiveAudio)
+        XCTAssertFalse(result.skydiveVisible)
+    }
+
+    func testClassifiesAntigravityAsTextInjectionEvenWhenProjectTitleContainsSkydiveRemote() {
         let snapshot = FrontmostAppSnapshot(
             appName: "Antigravity",
             bundleIdentifier: "com.google.antigravity",
             windowTitle: "skydive-remote — Antigravity",
             hasFocusedTextInput: false,
-            skydiveWindowVisible: false
+            skydiveWindowVisible: true,
+            skydiveOverlayState: .passivePill,
+            skydiveMicState: .muted
         )
         let result = VoiceTargetClassifier.classify(snapshot: snapshot)
         XCTAssertEqual(result.resolvedTarget, "antigravity")
@@ -67,27 +104,125 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertEqual(result.route, .textInjection)
     }
 
-    func testDesktopFallbackAutoOpensSkydiveOnAutoAndSkydiveTargetsOnly() {
-        let desktopSnapshot = FrontmostAppSnapshot(
+    func testShouldAutoOpenSkydiveHandlesHiddenPassivePillAndMutedActiveComposer() {
+        let hiddenSnapshot = FrontmostAppSnapshot(
             appName: "Finder",
             bundleIdentifier: "com.apple.finder",
             windowTitle: "",
             hasFocusedTextInput: false,
-            skydiveWindowVisible: false
+            skydiveWindowVisible: false,
+            skydiveOverlayState: .hidden,
+            skydiveMicState: .muted
         )
-        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .auto, snapshot: desktopSnapshot))
-        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: desktopSnapshot))
-        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .antigravity, snapshot: desktopSnapshot))
-        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .gemini, snapshot: desktopSnapshot))
+        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .auto, snapshot: hiddenSnapshot))
+        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: hiddenSnapshot))
+        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .antigravity, snapshot: hiddenSnapshot))
+        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .gemini, snapshot: hiddenSnapshot))
 
-        let visibleSkydiveSnapshot = FrontmostAppSnapshot(
+        // Passive pill visible on screen (`Skydive Launcher` idle) still requires activation/unmute!
+        let passivePillSnapshot = FrontmostAppSnapshot(
             appName: "Finder",
             bundleIdentifier: "com.apple.finder",
             windowTitle: "",
             hasFocusedTextInput: false,
-            skydiveWindowVisible: true
+            skydiveWindowVisible: true,
+            skydiveOverlayState: .passivePill,
+            skydiveMicState: .muted
         )
-        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: visibleSkydiveSnapshot))
+        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: passivePillSnapshot))
+
+        // Expanded composer with mic muted (`Unmute microphone · ⌘D`) still needs unmute!
+        let mutedComposerSnapshot = FrontmostAppSnapshot(
+            appName: "Skydive",
+            bundleIdentifier: "com.openai.sky.dive",
+            windowTitle: "Skydive Launcher",
+            hasFocusedTextInput: true,
+            skydiveWindowVisible: true,
+            skydiveOverlayState: .activeComposer,
+            skydiveMicState: .muted
+        )
+        XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: mutedComposerSnapshot))
+
+        // Expanded composer already unmuted (`Mute microphone · ⌘D`) must NOT be toggled off!
+        let unmutedComposerSnapshot = FrontmostAppSnapshot(
+            appName: "Skydive",
+            bundleIdentifier: "com.openai.sky.dive",
+            windowTitle: "Skydive Launcher",
+            hasFocusedTextInput: false,
+            skydiveWindowVisible: true,
+            skydiveOverlayState: .activeComposer,
+            skydiveMicState: .unmuted
+        )
+        XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: unmutedComposerSnapshot))
+    }
+
+    func testSkydiveAccessibilityParserDistinguishesUnmuteFromMuteWithoutSubstringBug() {
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["Unmute microphone · ⌘D"]),
+            .muted
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["Unmute microphone"]),
+            .muted
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["マイクのミュートを解除 · ⌘D"]),
+            .muted
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["Mute microphone · ⌘D"]),
+            .unmuted
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["マイクをミュート · ⌘D"]),
+            .unmuted
+        )
+        XCTAssertNil(SkydiveAccessibilityParser.classifyMicButton(labels: ["Stop Skydive · ⇧⌘."]))
+        XCTAssertTrue(SkydiveAccessibilityParser.isStopSkydiveButton(labels: ["Stop Skydive · ⇧⌘."]))
+        XCTAssertTrue(SkydiveAccessibilityParser.isGenericMicTrigger(labels: ["Microphone"]))
+        XCTAssertFalse(SkydiveAccessibilityParser.isGenericMicTrigger(labels: ["Stop Skydive · ⇧⌘."]))
+    }
+
+    func testSkydiveLauncherGeometryMatchesMeasuredWindowBounds() {
+        let bounds = CGRect(x: 1036, y: 3, width: 509, height: 116)
+        let micPt = SkydiveLauncherGeometry.micButtonPoint(in: bounds)
+        let textPt = SkydiveLauncherGeometry.textFieldPoint(in: bounds)
+        XCTAssertEqual(micPt.x, 1036 + 509 * 0.681, accuracy: 0.5)
+        XCTAssertEqual(micPt.y, 3 + 58, accuracy: 0.5)
+        XCTAssertEqual(textPt.x, 1036 + 509 * 0.400, accuracy: 0.5)
+        XCTAssertLessThan(textPt.x, micPt.x)
+    }
+
+    func testOverlayWindowClassifierExcludesSkydiveLauncherBarAndSkydiveRemoteSelf() {
+        let displayBounds = CGRect(x: 0, y: 0, width: 2205, height: 999)
+        let launcherBar = OverlayWindowCandidate(
+            windowID: 6942, ownerPID: 67661, ownerName: "Skydive", bundleIdentifier: "com.openai.sky.dive",
+            title: "Skydive Launcher", windowLayer: 104, alpha: 1.0,
+            frame: CGRect(x: 1036, y: 3, width: 509, height: 116)
+        )
+        let backdrop = OverlayWindowCandidate(
+            windowID: 6941, ownerPID: 67661, ownerName: "Skydive", bundleIdentifier: "com.openai.sky.dive",
+            title: "Skydive composer backdrop", windowLayer: 104, alpha: 1.0,
+            frame: CGRect(x: 1092, y: 0, width: 397, height: 167)
+        )
+        let selfWindow = OverlayWindowCandidate(
+            windowID: 7001, ownerPID: 888, ownerName: "Skydive Remote",
+            bundleIdentifier: "jp.solutus.skydiveremote.machost",
+            title: "Skydive Remote セットアップ", windowLayer: 8, alpha: 1.0,
+            frame: CGRect(x: 500, y: 200, width: 460, height: 590)
+        )
+        let realAnnotation = OverlayWindowCandidate(
+            windowID: 6999, ownerPID: 67661, ownerName: "Skydive", bundleIdentifier: "com.openai.sky.dive",
+            title: "Annotation Canvas", windowLayer: 105, alpha: 1.0,
+            frame: CGRect(x: 300, y: 300, width: 260, height: 140)
+        )
+
+        let selected = OverlayWindowClassifier.selectOverlayWindows(
+            [launcherBar, backdrop, selfWindow, realAnnotation],
+            displayBounds: displayBounds,
+            selfPID: 999
+        )
+        XCTAssertEqual(selected.map(\.windowID), [6999])
     }
 
     func testTextInputRoleDetection() {
