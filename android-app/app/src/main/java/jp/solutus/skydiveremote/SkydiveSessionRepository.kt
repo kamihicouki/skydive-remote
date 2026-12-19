@@ -13,6 +13,7 @@ import jp.solutus.skydiveremote.network.DisconnectReason
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.DisplayFrame
 import jp.solutus.skydiveremote.network.NetworkConnectivityMonitor
+import jp.solutus.skydiveremote.network.PairingUriParser
 import jp.solutus.skydiveremote.network.ReconnectPolicy
 import jp.solutus.skydiveremote.network.SkydiveRelayClient
 import jp.solutus.skydiveremote.network.StreamQualityMode
@@ -237,6 +238,36 @@ class SkydiveSessionRepository(private val appContext: Context) {
         syncForegroundService()
     }
 
+    fun applyPairingUri(rawUri: String): Boolean {
+        val parsed = PairingUriParser.parse(rawUri) ?: return false
+        val baseLabel = parsed.hostName.ifBlank { "MacBook" }
+
+        // Persist Tailscale backup profile first (if provided) so fallback switching works automatically
+        parsed.tailscaleEndpoint?.let { tsEndpoint ->
+            profileStore.recordSuccessfulConnection(
+                endpoint = tsEndpoint,
+                token = parsed.token,
+                defaultName = "$baseLabel (Tailscale)",
+                preferMobilePreset = true,
+                nowMs = System.currentTimeMillis() - 1000L
+            )
+        }
+
+        profileStore.recordSuccessfulConnection(
+            endpoint = parsed.primaryEndpoint,
+            token = parsed.token,
+            defaultName = "$baseLabel (LAN)",
+            preferMobilePreset = false
+        )
+        _savedProfiles.value = profileStore.listProfiles()
+
+        _endpointText.value = parsed.primaryEndpoint
+        _tokenText.value = parsed.token
+        showActionFeedback("QRペアリング完了: ${parsed.primaryEndpoint} に接続します")
+        connect(parsed.primaryEndpoint)
+        return true
+    }
+
     fun connectIfNeeded() {
         val status = connectionStatus.value
         if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) {
@@ -438,6 +469,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (connectionStatus.value != ConnectionStatus.CONNECTED) return
         if (_isPttHeld.value) return
         _isPttHeld.value = true
+        relayClient.sendPttStart()
         audioEngine.setPttPressed(true)
     }
 
@@ -451,7 +483,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val prev = _isCarMicActive.value
         _isCarMicActive.value = active
         audioEngine.setExternalMicActive(active)
-        if (!active && prev) {
+        if (active && !prev) {
+            relayClient.sendPttStart()
+        } else if (!active && prev) {
             relayClient.sendPttReleaseFlush()
         }
     }
@@ -466,6 +500,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
         if (active) {
             if (connectionStatus.value != ConnectionStatus.CONNECTED) return
             _isCarMicActive.value = true
+            relayClient.sendPttStart()
             audioEngine.start(hasMicPermission = checkMicPermission(), startLocalMic = true)
             audioEngine.setPttPressed(true)
         } else {

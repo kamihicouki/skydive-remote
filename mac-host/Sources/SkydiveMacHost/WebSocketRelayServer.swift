@@ -38,6 +38,7 @@ final class WebSocketRelayServer {
         }
     }
 
+    var onPttStarted: (() -> Void)?
     var onPttAudioPacket: ((Data) -> Void)?
     var onPttReleased: (() -> Void)?
     var onShortcutRequested: ((ShortcutInjector.Action) -> Void)?
@@ -352,7 +353,8 @@ final class WebSocketRelayServer {
             "cursor_only_v1",
             "adaptive_v1",
             "adpcm_audio_v1",
-            "h264_v1"
+            "h264_v1",
+            "dynamic_mic_v1"
         ]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
@@ -444,6 +446,7 @@ final class WebSocketRelayServer {
         switch packetType {
         case 0x03:
             if data.count > 1 {
+                onPttStarted?()
                 let pcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
                 onPttAudioPacket?(pcmPayload)
             }
@@ -455,6 +458,7 @@ final class WebSocketRelayServer {
                 let decodedPcm = pttAdpcmDecoder.decodeToPcmS16LE(adpcmPayload: adpcmPayload)
                 audioCodecLock.unlock()
                 if !decodedPcm.isEmpty {
+                    onPttStarted?()
                     onPttAudioPacket?(decodedPcm)
                 }
             }
@@ -541,6 +545,9 @@ final class WebSocketRelayServer {
 
         case "request_keyframe":
             onKeyframeRequested?()
+
+        case "ptt_start":
+            onPttStarted?()
 
         default:
             break
