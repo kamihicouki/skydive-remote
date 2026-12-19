@@ -12,18 +12,35 @@ NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
 
 mkdir -p "$OUT_DIR"
 
-echo "[1/5] Building SkydiveMacHost (release)..."
-swift build --package-path "$ROOT_DIR/mac-host" -c release
-BIN_PATH="$(swift build --package-path "$ROOT_DIR/mac-host" -c release --show-bin-path)/skydive-mac-host"
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "Error: built binary not found at $BIN_PATH" >&2
-  exit 1
-fi
-
-echo "[2/5] Assembling ${APP_NAME}.app bundle..."
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
+echo "[1/5] Building SkydiveMacHost (release)..."
+BIN_PATH=""
+if swift build --package-path "$ROOT_DIR/mac-host" -c release >/dev/null 2>&1; then
+  CANDIDATE="$(swift build --package-path "$ROOT_DIR/mac-host" -c release --show-bin-path)/skydive-mac-host"
+  if [[ -x "$CANDIDATE" ]]; then
+    BIN_PATH="$CANDIDATE"
+    echo "      Built via SwiftPM: $BIN_PATH"
+  fi
+fi
+
+if [[ -z "$BIN_PATH" ]]; then
+  echo "      SwiftPM build unavailable (CLT PackageDescription workaround); compiling directly via swiftc -O..."
+  SWIFTC_DIR="$STAGE_DIR/swiftc-build"
+  mkdir -p "$SWIFTC_DIR"
+  swiftc -O -parse-as-library -module-name SkydiveAnnotationCore \
+    -emit-module -emit-module-path "$SWIFTC_DIR/SkydiveAnnotationCore.swiftmodule" \
+    -emit-library -static -o "$SWIFTC_DIR/libSkydiveAnnotationCore.a" \
+    "$ROOT_DIR"/mac-host/Sources/SkydiveAnnotationCore/*.swift
+  swiftc -O -I "$SWIFTC_DIR" -L "$SWIFTC_DIR" -lSkydiveAnnotationCore \
+    -o "$SWIFTC_DIR/skydive-mac-host" \
+    "$ROOT_DIR"/mac-host/Sources/SkydiveMacHost/*.swift
+  BIN_PATH="$SWIFTC_DIR/skydive-mac-host"
+  echo "      Built via swiftc -O: $BIN_PATH"
+fi
+
+echo "[2/5] Assembling ${APP_NAME}.app bundle..."
 APP_DIR="$STAGE_DIR/${APP_NAME}.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/skydive-mac-host"
@@ -99,6 +116,10 @@ else
   codesign --deep --force --sign - "$APP_DIR"
   echo "      Ad-hoc signed (set APPLE_SIGN_IDENTITY for Developer ID signing)."
 fi
+
+# Also emit standalone .app in dist/ for direct local launch
+rm -rf "$OUT_DIR/${APP_NAME}.app"
+cp -R "$APP_DIR" "$OUT_DIR/${APP_NAME}.app"
 
 echo "[4/5] Building DMG..."
 DMG_STAGE="$STAGE_DIR/dmg-root"
