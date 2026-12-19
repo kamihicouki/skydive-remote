@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 import ApplicationServices
 import Darwin
+import SkydiveAnnotationCore
 
 struct HostCLIOptions {
     var port: UInt16 = 8787
@@ -209,6 +210,9 @@ let annotationDetector: OverlayAnnotationDetector? = options.detectAnnotations
         debugLogging: options.debugAnnotations
     )
     : nil
+let frontmostMonitor = FrontmostAppMonitor()
+let pttSessionLock = NSLock()
+var isPttSessionActive = false
 let inputQueue = DispatchQueue(label: "jp.solutus.skydive.input", qos: .userInteractive)
 let menuBarController = MenuBarStatusController(enabled: options.enableMenuBar)
 var activePresetName = options.initialPreset.name
@@ -245,6 +249,7 @@ func refreshMenuBarStatus(clientCount: Int? = nil) {
 func gracefulShutdown() {
     print("\n[Host] 終了処理中...")
     micSwitcher.restoreImmediately()
+    frontmostMonitor.stop()
     setupWindowController.close()
     menuBarController.deactivate()
     setupHttpServer.stop()
@@ -298,8 +303,29 @@ annotationDetector?.onAnnotationPayload = { [weak server] payload, target in
     server?.broadcastAnnotation(payload: payload, isActive: target.active)
 }
 
-server.onPttStarted = { [weak micSwitcher] in
+frontmostMonitor.hasConnectedClients = { [weak server] in
+    (server?.connectedClientCount ?? 0) > 0
+}
+frontmostMonitor.onActiveTargetChanged = { [weak server] classification in
+    server?.broadcastActiveTarget(payload: classification.toWirePayload())
+}
+
+server.onPttStarted = { [weak micSwitcher, weak frontmostMonitor, weak annotationDetector] target in
     micSwitcher?.activateForPtt()
+    pttSessionLock.lock()
+    let shouldTriggerAutoOpen = !isPttSessionActive
+    isPttSessionActive = true
+    pttSessionLock.unlock()
+    guard shouldTriggerAutoOpen else { return }
+    inputQueue.async {
+        guard let monitor = frontmostMonitor else { return }
+        let snapshot = monitor.currentSnapshot()
+        if VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: target, snapshot: snapshot) {
+            annotationDetector?.notifyShortcut(.toggleSkydive)
+            ShortcutInjector.perform(.toggleSkydive)
+            print("[TargetRouter] Skydive 未表示のため Control + Space で自動起動しました (target=\(target.rawValue))")
+        }
+    }
 }
 
 server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
@@ -307,8 +333,22 @@ server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
 }
 
 server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher] in
+    pttSessionLock.lock()
+    isPttSessionActive = false
+    pttSessionLock.unlock()
     blackHoleOutput?.flushSilence()
     micSwitcher?.scheduleRestoreAfterPtt()
+}
+
+server.onVoiceTextRequested = { [weak frontmostMonitor] target, text, submitReturn in
+    inputQueue.async {
+        let switched = frontmostMonitor?.activateTargetApp(target) ?? false
+        if switched {
+            usleep(180_000)
+        }
+        RemoteInputInjector.typeText(text, submitWithReturn: submitReturn)
+        print("[TargetRouter] 音声テキスト入力完了 (target=\(target.rawValue), chars=\(text.count), submit=\(submitReturn))")
+    }
 }
 
 server.onShortcutRequested = { [weak annotationDetector] action in
@@ -366,7 +406,12 @@ server.onBackpressureDrop = { [weak capturer] in
 
 server.onClientCountChanged = { count in
     if count == 0 {
+        pttSessionLock.lock()
+        isPttSessionActive = false
+        pttSessionLock.unlock()
         micSwitcher.restoreImmediately()
+    } else {
+        frontmostMonitor.publishCurrentImmediately()
     }
     refreshMenuBarStatus(clientCount: count)
 }
@@ -400,6 +445,8 @@ menuBarController.onToggleAutoMicSwitch = { enabled in
 menuBarController.onQuitRequested = {
     gracefulShutdown()
 }
+
+frontmostMonitor.start()
 
 do {
     try server.start(port: options.port)

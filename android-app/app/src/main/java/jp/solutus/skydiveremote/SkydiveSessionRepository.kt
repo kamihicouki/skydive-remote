@@ -20,6 +20,11 @@ import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.service.SkydiveForegroundService
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
+import jp.solutus.skydiveremote.voice.AndroidSpeechDictationEngine
+import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
+import jp.solutus.skydiveremote.voice.MacActiveTarget
+import jp.solutus.skydiveremote.voice.VoiceTarget
+import jp.solutus.skydiveremote.voice.VoiceTargetRouter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +49,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private val profileStore = ConnectionProfileStore(prefs)
     private val reconnectPolicy = ReconnectPolicy()
     private val audioEngine = DuplexAudioEngine(appContext)
+    private val speechDictationEngine = AndroidSpeechDictationEngine(appContext)
     private val relayClient = SkydiveRelayClient { data, offset, length ->
         audioEngine.playRemotePcmFrame(data, offset, length)
     }
@@ -64,6 +70,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val hostSupportsRemoteInput: StateFlow<Boolean> = relayClient.hostSupportsRemoteInput
     val hostSupportsH264: StateFlow<Boolean> = relayClient.hostSupportsH264
     val hostSupportsAdpcmAudio: StateFlow<Boolean> = relayClient.hostSupportsAdpcmAudio
+    val hostSupportsVoiceTargets: StateFlow<Boolean> = relayClient.hostSupportsVoiceTargets
+    val macActiveTarget: StateFlow<MacActiveTarget> = relayClient.macActiveTarget
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
     val micLevel: StateFlow<Float> = audioEngine.micLevel
@@ -83,6 +91,19 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     private val _isPttHeld = MutableStateFlow(false)
     val isPttHeld: StateFlow<Boolean> = _isPttHeld.asStateFlow()
+
+    private val _selectedVoiceTarget = MutableStateFlow(
+        VoiceTarget.fromPref(prefs.getString("voice_target", null))
+    )
+    val selectedVoiceTarget: StateFlow<VoiceTarget> = _selectedVoiceTarget.asStateFlow()
+
+    private val _voiceAutoSubmit = MutableStateFlow(prefs.getBoolean("voice_auto_submit", true))
+    val voiceAutoSubmit: StateFlow<Boolean> = _voiceAutoSubmit.asStateFlow()
+
+    private val _sttPartialText = MutableStateFlow("")
+    val sttPartialText: StateFlow<String> = _sttPartialText.asStateFlow()
+
+    private var activePttRoute: EffectiveVoiceRoute? = null
 
     private val _isCarMicActive = MutableStateFlow(false)
     val isCarMicActive: StateFlow<Boolean> = _isCarMicActive.asStateFlow()
@@ -465,18 +486,89 @@ class SkydiveSessionRepository(private val appContext: Context) {
         SkydiveForegroundService.startOrUpdate(appContext, title, body)
     }
 
+    fun selectVoiceTarget(target: VoiceTarget) {
+        if (_selectedVoiceTarget.value == target) return
+        _selectedVoiceTarget.value = target
+        prefs.edit().putString("voice_target", target.wireKey).apply()
+        showActionFeedback("送信先: ${target.label}（${target.description}）")
+    }
+
+    fun toggleVoiceAutoSubmit() {
+        val next = !_voiceAutoSubmit.value
+        _voiceAutoSubmit.value = next
+        prefs.edit().putBoolean("voice_auto_submit", next).apply()
+        showActionFeedback(if (next) "Enter自動送信: ON" else "Enter自動送信: OFF（入力のみ）")
+    }
+
     fun onPttPressed() {
         if (connectionStatus.value != ConnectionStatus.CONNECTED) return
         if (_isPttHeld.value) return
+        val route = VoiceTargetRouter.resolve(_selectedVoiceTarget.value, macActiveTarget.value)
+        activePttRoute = route
         _isPttHeld.value = true
-        relayClient.sendPttStart()
-        audioEngine.setPttPressed(true)
+
+        when (route) {
+            is EffectiveVoiceRoute.SkydiveAudio -> {
+                _sttPartialText.value = ""
+                relayClient.sendPttStart(target = route.wireTarget, autoSubmit = _voiceAutoSubmit.value)
+                audioEngine.setPttPressed(true)
+            }
+
+            is EffectiveVoiceRoute.TextDictation -> {
+                _sttPartialText.value = ""
+                audioEngine.suspendMicForSpeechRecognizer(suspended = true)
+                val targetWire = route.wireTarget
+                val targetDisplay = route.displayTargetName
+                val submit = _voiceAutoSubmit.value
+                speechDictationEngine.startListening(
+                    onPartial = { partial ->
+                        scope.launch { _sttPartialText.value = partial }
+                    },
+                    onRmsLevel = { level ->
+                        audioEngine.updateExternalMicLevel(level)
+                    },
+                    onFinal = { finalText ->
+                        scope.launch {
+                            _sttPartialText.value = ""
+                            audioEngine.suspendMicForSpeechRecognizer(
+                                suspended = false,
+                                resumeLocalMic = isPhoneInForeground && !_isCarSessionActive.value
+                            )
+                            if (connectionStatus.value == ConnectionStatus.CONNECTED) {
+                                relayClient.sendVoiceText(targetWire, finalText, submit)
+                                val preview = if (finalText.length > 20) finalText.take(20) + "…" else finalText
+                                showActionFeedback("$targetDisplay へ送信: 「$preview」")
+                            }
+                        }
+                    },
+                    onError = { message ->
+                        scope.launch {
+                            _sttPartialText.value = ""
+                            audioEngine.suspendMicForSpeechRecognizer(
+                                suspended = false,
+                                resumeLocalMic = isPhoneInForeground && !_isCarSessionActive.value
+                            )
+                            showActionFeedback(message)
+                        }
+                    }
+                )
+            }
+        }
     }
 
     fun onPttReleased() {
         if (!_isPttHeld.value) return
         _isPttHeld.value = false
-        audioEngine.setPttPressed(false)
+        val route = activePttRoute
+        activePttRoute = null
+        when (route) {
+            is EffectiveVoiceRoute.TextDictation -> {
+                speechDictationEngine.stopAndFinalize()
+            }
+            else -> {
+                audioEngine.setPttPressed(false)
+            }
+        }
     }
 
     fun setCarMicStreamingState(active: Boolean) {

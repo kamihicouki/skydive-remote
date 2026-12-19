@@ -123,6 +123,29 @@ class DuplexAudioEngine(context: Context) {
         }
     }
 
+    /**
+     * Temporarily releases AudioRecord while Android's built-in SpeechRecognizer
+     * captures voice dictation for text-input targets (Antigravity / Gemini), then
+     * resumes low-latency capture once dictation completes.
+     */
+    fun suspendMicForSpeechRecognizer(suspended: Boolean, resumeLocalMic: Boolean = true) {
+        if (suspended) {
+            isPttActive.set(false)
+            isExternalMicActive.set(true)
+            stopMicCapture()
+            updateTrackVolume()
+        } else {
+            isExternalMicActive.set(false)
+            if (!isPttActive.get()) {
+                _micLevel.value = 0f
+            }
+            updateTrackVolume()
+            if (resumeLocalMic && isRunning.get() && micPermissionGranted && !isCarOutputMode.get()) {
+                ensureMicCaptureRunning()
+            }
+        }
+    }
+
     fun onForegrounded() {
         if (!isRunning.get()) return
         if (!isCarOutputMode.get()) {
