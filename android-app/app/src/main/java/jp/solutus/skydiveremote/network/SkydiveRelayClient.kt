@@ -566,6 +566,16 @@ class SkydiveRelayClient(
         resetStreamMetrics()
     }
 
+    fun sendPttStart() {
+        val ws = webSocket ?: return
+        if (_status.value != ConnectionStatus.CONNECTED) return
+        val payload = JSONObject().apply {
+            put("type", "ptt_start")
+            if (authToken.isNotEmpty()) put("token", authToken)
+        }
+        ws.send(payload.toString())
+    }
+
     fun sendPttAudioPacket(packetWithHeader0x03: ByteArray) {
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return

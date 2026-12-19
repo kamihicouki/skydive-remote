@@ -45,6 +45,14 @@
                 <action android:name="android.intent.action.VOICE_COMMAND" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="skydive"
+                    android:host="pair" />
+            </intent-filter>
         </activity>
 
         <!-- Foreground Service maintaining WebSocket & audio session during screen-off / car mode -->

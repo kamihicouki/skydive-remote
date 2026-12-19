@@ -1,19 +1,29 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ApplicationServices
 import Darwin
 
 struct HostCLIOptions {
     var port: UInt16 = 8787
+    var setupPort: UInt16? = nil
     var deviceName: String = "BlackHole 2ch"
     var displayIndex: Int = 0
     var initialPreset: StreamPreset = .auto
     var token: String? = nil
+    var apkPath: String? = nil
     var listDevicesOnly: Bool = false
     var detectAnnotations: Bool = true
     var strictOpenAIOverlays: Bool = false
     var debugAnnotations: Bool = false
     var enableMenuBar: Bool = true
+    var enableAutoMicSwitch: Bool = true
+    var forceShowSetupWindow: Bool = false
+    var suppressSetupWindow: Bool = false
+
+    var resolvedSetupPort: UInt16 {
+        setupPort ?? (port < UInt16.max ? port + 1 : 8788)
+    }
 
     static func parse() -> HostCLIOptions {
         var opts = HostCLIOptions()
@@ -24,6 +34,11 @@ struct HostCLIOptions {
             case "--port", "-p":
                 if i + 1 < args.count, let p = UInt16(args[i + 1]) {
                     opts.port = p
+                    i += 1
+                }
+            case "--setup-port":
+                if i + 1 < args.count, let p = UInt16(args[i + 1]) {
+                    opts.setupPort = p
                     i += 1
                 }
             case "--device", "-d":
@@ -46,6 +61,17 @@ struct HostCLIOptions {
                     opts.token = args[i + 1]
                     i += 1
                 }
+            case "--apk":
+                if i + 1 < args.count {
+                    opts.apkPath = args[i + 1]
+                    i += 1
+                }
+            case "--no-auto-mic-switch":
+                opts.enableAutoMicSwitch = false
+            case "--setup", "--show-setup":
+                opts.forceShowSetupWindow = true
+            case "--no-setup-window":
+                opts.suppressSetupWindow = true
             case "--no-annotation-detect":
                 opts.detectAnnotations = false
             case "--strict-openai-overlays":
@@ -69,17 +95,22 @@ struct HostCLIOptions {
 
     static func printUsage() {
         print("""
-        Skydive Remote Mac Host (Adaptive Streaming + H.264 + IMA-ADPCM + Menu Bar)
+        Skydive Remote Mac Host (Adaptive Streaming + QR Setup + Dynamic Mic Switch)
 
         使い方:
           swift run skydive-mac-host [オプション]
 
         オプション:
           --port, -p <PORT>          待受WebSocketポート (既定: 8787)
+          --setup-port <PORT>        Android QRセットアップ / APK配信 HTTPポート (既定: PORT+1 = 8788)
           --device, -d <NAME>        PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
+          --apk <PATH>               QRセットアップで直接配信する Android APK のパス
           --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 0)
           --preset <auto|lan|mobile> 初期配信プリセット (既定: auto)
           --token <SECRET>           接続ハンドシェイク認証トークン (映像/音声/操作すべて保護)
+          --no-auto-mic-switch       PTT押下時のみmacOSデフォルト入力を自動切替する機能を無効化
+          --setup, --show-setup      起動時に Android QR セットアップ画面を表示
+          --no-setup-window          起動時の自動セットアップ画面表示を抑止
           --no-menubar, --headless   macOS メニューバー常駐アイコンを無効化 (CLIのみ)
           --no-annotation-detect     オーバーレイ注釈検出を無効化
           --strict-openai-overlays   OpenAI/ChatGPT/Skydive系プロセスのオーバーレイのみ監視
@@ -139,18 +170,39 @@ print("====================================================")
 _ = ShortcutInjector.promptAccessibilityIfNeeded()
 
 let blackHoleOutput = BlackHoleAudioOutput()
+var blackHoleReady = false
 do {
     try blackHoleOutput.start(preferredDeviceSubstring: options.deviceName)
+    blackHoleReady = true
 } catch {
-    fputs("[エラー] \(error.localizedDescription)\n", stderr)
-    exit(1)
+    fputs("[警告] \(error.localizedDescription)\n", stderr)
+    if !options.enableMenuBar {
+        exit(1)
+    }
 }
+
+let micSwitcher = DynamicInputDeviceSwitcher(
+    preferredVirtualSubstring: options.deviceName,
+    enabled: options.enableAutoMicSwitch && blackHoleReady
+)
 
 let capturer = ScreenAndAudioCapturer()
 let server = WebSocketRelayServer(
     authToken: options.token,
     annotationDetectionEnabled: options.detectAnnotations
 )
+let setupHttpServer = SetupHttpServer(
+    config: SetupHttpServer.Configuration(
+        setupPort: options.resolvedSetupPort,
+        wsPort: options.port,
+        authToken: options.token,
+        explicitApkPath: options.apkPath,
+        apkFallbackReleaseURL: "https://github.com/kamihicouki/skydive-remote/releases"
+    ),
+    endpointsProvider: { localIPv4Addresses() }
+)
+let setupWindowController = SetupWindowController()
+
 let annotationDetector: OverlayAnnotationDetector? = options.detectAnnotations
     ? OverlayAnnotationDetector(
         strictOpenAIOnly: options.strictOpenAIOverlays,
@@ -163,20 +215,39 @@ var activePresetName = options.initialPreset.name
 
 let ips = localIPv4Addresses()
 
+func makeSetupViewModel(clientCount: Int? = nil) -> SetupWindowController.ViewModel {
+    SetupWindowController.ViewModel(
+        setupURL: setupHttpServer.currentSetupURL(),
+        hasLocalApk: setupHttpServer.hasLocalApk,
+        screenCaptureGranted: CGPreflightScreenCaptureAccess(),
+        accessibilityGranted: AXIsProcessTrusted(),
+        virtualMicName: blackHoleReady ? blackHoleOutput.targetDeviceName : "",
+        autoMicSwitchEnabled: micSwitcher.isEnabled,
+        clientCount: clientCount ?? server.connectedClientCount
+    )
+}
+
 func refreshMenuBarStatus(clientCount: Int? = nil) {
+    let count = clientCount ?? server.connectedClientCount
     let snapshot = MenuBarStatusController.HostStatusSnapshot.withLivePermissions(
         port: options.port,
         endpoints: localIPv4Addresses(),
-        clientCount: clientCount ?? server.connectedClientCount,
+        clientCount: count,
         presetName: activePresetName,
-        targetAudioDevice: blackHoleOutput.targetDeviceName
+        targetAudioDevice: blackHoleReady ? blackHoleOutput.targetDeviceName : "",
+        autoMicSwitchEnabled: micSwitcher.isEnabled,
+        isMicSwitchedNow: micSwitcher.isSwitchedToVirtualMic
     )
     menuBarController.updateStatus(snapshot)
+    setupWindowController.update(with: makeSetupViewModel(clientCount: count))
 }
 
 func gracefulShutdown() {
     print("\n[Host] 終了処理中...")
+    micSwitcher.restoreImmediately()
+    setupWindowController.close()
     menuBarController.deactivate()
+    setupHttpServer.stop()
     server.stop()
     blackHoleOutput.stop()
     Task {
@@ -184,6 +255,14 @@ func gracefulShutdown() {
         await capturer.stop()
         exit(0)
     }
+}
+
+micSwitcher.onStateChanged = { _ in
+    refreshMenuBarStatus()
+}
+
+setupWindowController.onRefreshRequested = {
+    refreshMenuBarStatus()
 }
 
 capturer.activeCodecNeeds = { [weak server] in
@@ -219,12 +298,17 @@ annotationDetector?.onAnnotationPayload = { [weak server] payload, target in
     server?.broadcastAnnotation(payload: payload, isActive: target.active)
 }
 
+server.onPttStarted = { [weak micSwitcher] in
+    micSwitcher?.activateForPtt()
+}
+
 server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
     blackHoleOutput?.enqueuePCM24kMono(pcm)
 }
 
-server.onPttReleased = { [weak blackHoleOutput] in
+server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher] in
     blackHoleOutput?.flushSilence()
+    micSwitcher?.scheduleRestoreAfterPtt()
 }
 
 server.onShortcutRequested = { [weak annotationDetector] action in
@@ -281,6 +365,9 @@ server.onBackpressureDrop = { [weak capturer] in
 }
 
 server.onClientCountChanged = { count in
+    if count == 0 {
+        micSwitcher.restoreImmediately()
+    }
     refreshMenuBarStatus(clientCount: count)
 }
 
@@ -301,6 +388,15 @@ menuBarController.onSelectPreset = { [weak capturer] modeKey in
     refreshMenuBarStatus()
 }
 
+menuBarController.onOpenSetupWindow = {
+    setupWindowController.show(with: makeSetupViewModel())
+}
+
+menuBarController.onToggleAutoMicSwitch = { enabled in
+    micSwitcher.setEnabled(enabled)
+    refreshMenuBarStatus()
+}
+
 menuBarController.onQuitRequested = {
     gracefulShutdown()
 }
@@ -309,7 +405,14 @@ do {
     try server.start(port: options.port)
 } catch {
     fputs("[エラー] サーバー起動失敗: \(error.localizedDescription)\n", stderr)
+    micSwitcher.restoreImmediately()
     exit(1)
+}
+
+do {
+    try setupHttpServer.start()
+} catch {
+    fputs("[警告] セットアップ HTTP サーバー起動失敗: \(error.localizedDescription)\n", stderr)
 }
 
 if !ips.isEmpty {
@@ -318,7 +421,14 @@ if !ips.isEmpty {
         print("   • \(ip)")
     }
 }
-print("[Tip] macOS の「システム設定 → サウンド → 入力」を '\(blackHoleOutput.targetDeviceName)' に設定した状態で ChatGPT Skydive を起動してください。")
+if let setupURL = setupHttpServer.currentSetupURL() {
+    print("[Setup] Android クイックセットアップ URL (QR): \(setupURL)")
+}
+if micSwitcher.isEnabled {
+    print("[MicSwitch] 透過的マイク自動切替: 有効（普段のマイクのまま使用可。Android PTT押下中のみ '\(blackHoleOutput.targetDeviceName)' へ自動切替）")
+} else if blackHoleReady {
+    print("[Tip] macOS の「システム設定 → サウンド → 入力」を '\(blackHoleOutput.targetDeviceName)' に設定した状態で ChatGPT Skydive を起動してください。")
+}
 if options.detectAnnotations {
     print("[Annotation] オーバーレイ注釈検出: 有効 (\(options.strictOpenAIOverlays ? "OpenAI系限定" : "OpenAI系優先 + 非システムオーバーレイ"))")
 }
@@ -328,11 +438,18 @@ let initialSnapshot = MenuBarStatusController.HostStatusSnapshot.withLivePermiss
     endpoints: ips,
     clientCount: 0,
     presetName: activePresetName,
-    targetAudioDevice: blackHoleOutput.targetDeviceName
+    targetAudioDevice: blackHoleReady ? blackHoleOutput.targetDeviceName : "",
+    autoMicSwitchEnabled: micSwitcher.isEnabled,
+    isMicSwitchedNow: false
 )
 let menuBarActive = menuBarController.activateIfPossible(initialStatus: initialSnapshot)
 if menuBarActive {
     print("[MenuBar] macOS メニューバー常駐ステータスアイコンを有効化しました。")
+    let launchedAsAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    let needsOnboarding = !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() || !blackHoleReady
+    if !options.suppressSetupWindow && (options.forceShowSetupWindow || launchedAsAppBundle || needsOnboarding) {
+        setupWindowController.show(with: makeSetupViewModel(clientCount: 0))
+    }
 }
 
 Task {
@@ -341,17 +458,29 @@ Task {
         annotationDetector?.start(display: display)
         refreshMenuBarStatus()
     } catch {
-        fputs("[エラー] ScreenCaptureKit 開始失敗: \(error.localizedDescription)\n", stderr)
-        exit(1)
+        fputs("[警告] ScreenCaptureKit 開始失敗: \(error.localizedDescription)\n", stderr)
+        if !menuBarActive {
+            micSwitcher.restoreImmediately()
+            exit(1)
+        } else {
+            refreshMenuBarStatus()
+        }
     }
 }
 
 signal(SIGINT, SIG_IGN)
-let sigSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigSource.setEventHandler {
+let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+sigIntSource.setEventHandler {
     gracefulShutdown()
 }
-sigSource.resume()
+sigIntSource.resume()
+
+signal(SIGTERM, SIG_IGN)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigTermSource.setEventHandler {
+    gracefulShutdown()
+}
+sigTermSource.resume()
 
 if menuBarActive {
     NSApplication.shared.run()

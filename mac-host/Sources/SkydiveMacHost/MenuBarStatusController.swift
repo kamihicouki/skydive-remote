@@ -15,13 +15,17 @@ final class MenuBarStatusController: NSObject {
         var targetAudioDevice: String
         var screenCaptureGranted: Bool
         var accessibilityGranted: Bool
+        var autoMicSwitchEnabled: Bool = true
+        var isMicSwitchedNow: Bool = false
 
         static func withLivePermissions(
             port: UInt16,
             endpoints: [String],
             clientCount: Int,
             presetName: String,
-            targetAudioDevice: String
+            targetAudioDevice: String,
+            autoMicSwitchEnabled: Bool = true,
+            isMicSwitchedNow: Bool = false
         ) -> HostStatusSnapshot {
             HostStatusSnapshot(
                 port: port,
@@ -30,7 +34,9 @@ final class MenuBarStatusController: NSObject {
                 presetName: presetName,
                 targetAudioDevice: targetAudioDevice,
                 screenCaptureGranted: CGPreflightScreenCaptureAccess(),
-                accessibilityGranted: AXIsProcessTrusted()
+                accessibilityGranted: AXIsProcessTrusted(),
+                autoMicSwitchEnabled: autoMicSwitchEnabled,
+                isMicSwitchedNow: isMicSwitchedNow
             )
         }
     }
@@ -49,6 +55,8 @@ final class MenuBarStatusController: NSObject {
     var onToggleSkydive: (() -> Void)?
     var onEmergencyStop: (() -> Void)?
     var onSelectPreset: ((String) -> Void)?
+    var onOpenSetupWindow: (() -> Void)?
+    var onToggleAutoMicSwitch: ((Bool) -> Void)?
     var onQuitRequested: (() -> Void)?
 
     private let enabled: Bool
@@ -197,7 +205,29 @@ final class MenuBarStatusController: NSObject {
 
         menu.addItem(makeInfoItem(title: "画面収録: \(screenStatus)"))
         menu.addItem(makeInfoItem(title: "アクセシビリティ: \(axStatus)"))
-        menu.addItem(makeInfoItem(title: "仮想マイク: \(audioDevice)"))
+        let micStateSuffix = snapshot.isMicSwitchedNow
+            ? " (PTT入力中)"
+            : (snapshot.autoMicSwitchEnabled ? " (PTT時のみ自動切替)" : " (手動)")
+        menu.addItem(makeInfoItem(title: "仮想マイク: \(audioDevice)\(micStateSuffix)"))
+
+        let autoMicItem = NSMenuItem(
+            title: "PTT 時のみマイク自動切替",
+            action: #selector(handleToggleAutoMicSwitch(_:)),
+            keyEquivalent: ""
+        )
+        autoMicItem.target = self
+        autoMicItem.isEnabled = true
+        autoMicItem.state = snapshot.autoMicSwitchEnabled ? .on : .off
+        menu.addItem(autoMicItem)
+
+        let setupItem = NSMenuItem(
+            title: "Android セットアップ QR を表示...",
+            action: #selector(handleOpenSetupWindow(_:)),
+            keyEquivalent: "s"
+        )
+        setupItem.target = self
+        setupItem.isEnabled = true
+        menu.addItem(setupItem)
         menu.addItem(.separator())
 
         // 3. Copyable endpoints
@@ -337,6 +367,17 @@ final class MenuBarStatusController: NSObject {
     @MainActor
     @objc private func handleEmergencyStop(_ sender: NSMenuItem) {
         onEmergencyStop?()
+    }
+
+    @MainActor
+    @objc private func handleOpenSetupWindow(_ sender: NSMenuItem) {
+        onOpenSetupWindow?()
+    }
+
+    @MainActor
+    @objc private func handleToggleAutoMicSwitch(_ sender: NSMenuItem) {
+        let nextState = (sender.state != .on)
+        onToggleAutoMicSwitch?(nextState)
     }
 
     @MainActor

@@ -95,8 +95,15 @@ class MainActivity : ComponentActivity() {
 
     private fun handleAssistIntent(intent: Intent?) {
         val action = intent?.action ?: return
+        val repo = (application as SkydiveApplication).sessionRepository
+        if (action == Intent.ACTION_VIEW) {
+            val uriString = intent.dataString
+            if (!uriString.isNullOrBlank() && uriString.startsWith("skydive://", ignoreCase = true)) {
+                repo.applyPairingUri(uriString)
+                return
+            }
+        }
         if (action == Intent.ACTION_ASSIST || action == Intent.ACTION_VOICE_COMMAND) {
-            val repo = (application as SkydiveApplication).sessionRepository
             repo.connectIfNeeded()
         }
     }
