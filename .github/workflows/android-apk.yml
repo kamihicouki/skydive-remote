@@ -1,4 +1,4 @@
-name: Android APK
+name: Android APK & Mac DMG Release
 on:
   push:
     branches:
@@ -49,8 +49,34 @@ jobs:
           name: skydive-remote-apk
           path: dist/skydive-remote.apk
           if-no-files-found: error
-  publish:
+
+  build-mac:
     needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: skydive-remote-apk
+          path: dist
+      - name: Build Mac Host App & DMG (with bundled APK)
+        run: |
+          bash scripts/build-mac-dmg.sh
+          ditto -c -k --sequesterRsrc --keepParent "dist/Skydive Remote.app" "dist/SkydiveRemote-MacApp.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skydive-remote-mac-bundle
+          path: |
+            dist/SkydiveRemote-*.dmg
+            dist/SkydiveRemote-MacApp.zip
+          if-no-files-found: error
+
+  publish:
+    needs:
+      - build
+      - build-mac
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -60,7 +86,11 @@ jobs:
         with:
           name: skydive-remote-apk
           path: dist
-      - name: Publish APK
+      - uses: actions/download-artifact@v4
+        with:
+          name: skydive-remote-mac-bundle
+          path: dist
+      - name: Publish APK & Mac DMG Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/skydive-remote.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive Remote APK ${GITHUB_SHA:0:7}" --notes "Automated APK build with persistent signing key (supports in-place upgrades over v0.4.0+ builds without uninstalling)." --prerelease
+        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/skydive-remote.apk dist/SkydiveRemote-*.dmg dist/SkydiveRemote-MacApp.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive Remote v0.9.0 (${GITHUB_SHA:0:7})" --notes "Automated v0.9.0 release containing persistently-signed Android APK and macOS Skydive Remote.app / DMG (with APK pre-bundled for offline QR setup)." --prerelease

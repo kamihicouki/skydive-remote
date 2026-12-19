@@ -4,18 +4,23 @@ import CoreGraphics
 import ApplicationServices
 import SkydiveAnnotationCore
 
-/// Observes the macOS frontmost application, focused window title, and Accessibility
-/// text-input focus, broadcasting `active_target` changes to connected Android clients
-/// and activating requested target apps (`Antigravity`, `Gemini`, `Skydive`).
+/// Observes the macOS frontmost application, focused window title, Accessibility text-input focus,
+/// and OpenAI Skydive's live overlay/microphone state, broadcasting `active_target` changes to
+/// connected Android clients and activating requested target apps (`Antigravity`, `Gemini`, `Skydive`).
 final class FrontmostAppMonitor {
     var onActiveTargetChanged: ((ActiveTargetClassification) -> Void)?
     var hasConnectedClients: (() -> Bool)?
 
+    private let skydiveController: SkydiveController
     private let queue = DispatchQueue(label: "jp.solutus.skydive.frontmost", qos: .utility)
     private var pollTimer: DispatchSourceTimer?
     private var workspaceObserver: NSObjectProtocol?
     private var lastPublished: ActiveTargetClassification?
     private var isRunning = false
+
+    init(skydiveController: SkydiveController) {
+        self.skydiveController = skydiveController
+    }
 
     func start() {
         queue.async { [weak self] in
@@ -36,7 +41,7 @@ final class FrontmostAppMonitor {
             }
 
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(1200))
+            timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(1100))
             timer.setEventHandler { [weak self] in
                 guard let self = self else { return }
                 guard self.hasConnectedClients?() == true else { return }
@@ -75,14 +80,16 @@ final class FrontmostAppMonitor {
         let pid = frontApp?.processIdentifier ?? 0
 
         let axInfo = readAccessibilityFocus(frontPid: pid)
-        let skydiveVisible = detectSkydiveWindowVisible(frontAppName: appName, frontBundleId: bundleId)
+        let skydiveState = skydiveController.inspectLiveState()
 
         return FrontmostAppSnapshot(
             appName: appName,
             bundleIdentifier: bundleId,
             windowTitle: axInfo.windowTitle,
             hasFocusedTextInput: axInfo.hasTextInput,
-            skydiveWindowVisible: skydiveVisible
+            skydiveWindowVisible: skydiveState.overlayState.isVisible,
+            skydiveOverlayState: skydiveState.overlayState,
+            skydiveMicState: skydiveState.micState
         )
     }
 
@@ -98,10 +105,13 @@ final class FrontmostAppMonitor {
             return false
 
         case .skydive:
-            let snapshot = currentSnapshot()
-            if !snapshot.skydiveWindowVisible {
+            let state = skydiveController.inspectLiveState()
+            if state.overlayState == .hidden {
                 ShortcutInjector.perform(.toggleSkydive)
                 return true
+            }
+            if let app = state.app, !app.isActive {
+                return AppActivationHelper.activate(app)
             }
             return false
 
@@ -114,11 +124,10 @@ final class FrontmostAppMonitor {
                 let bid = app.bundleIdentifier?.lowercased() ?? ""
                 return name.contains("antigravity") || bid.contains("antigravity")
             }) {
-                let ok = running.activate(options: [.activateIgnoringOtherApps])
+                let ok = AppActivationHelper.activate(running)
                 print("[TargetRouter] Antigravity を前面化しました (activated=\(ok))")
                 return ok
             }
-            // Attempt to launch Antigravity if installed in /Applications
             let launchTask = Process()
             launchTask.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             launchTask.arguments = ["-a", "Antigravity"]
@@ -127,19 +136,17 @@ final class FrontmostAppMonitor {
             return true
 
         case .gemini:
-            // If frontmost app is already a browser showing Gemini or Gemini app, keep it focused
             let snapshot = currentSnapshot()
             if VoiceTargetClassifier.classify(snapshot: snapshot).resolvedTarget == "gemini" {
                 return false
             }
-            // Prefer dedicated Gemini app if running, otherwise bring Chrome/Arc/Safari/Brave to front
             let runningApps = NSWorkspace.shared.runningApplications
             if let geminiApp = runningApps.first(where: { app in
                 let name = app.localizedName?.lowercased() ?? ""
                 let bid = app.bundleIdentifier?.lowercased() ?? ""
                 return name.contains("gemini") || bid.contains("gemini")
             }) {
-                let ok = geminiApp.activate(options: [.activateIgnoringOtherApps])
+                let ok = AppActivationHelper.activate(geminiApp)
                 print("[TargetRouter] Gemini アプリを前面化しました (activated=\(ok))")
                 return ok
             }
@@ -155,7 +162,7 @@ final class FrontmostAppMonitor {
                 if let browser = runningApps.first(where: {
                     $0.bundleIdentifier?.caseInsensitiveCompare(browserBid) == .orderedSame
                 }) {
-                    let ok = browser.activate(options: [.activateIgnoringOtherApps])
+                    let ok = AppActivationHelper.activate(browser)
                     print("[TargetRouter] ブラウザ (\(browser.localizedName ?? browserBid)) を前面化しました (activated=\(ok))")
                     return ok
                 }
@@ -181,6 +188,7 @@ final class FrontmostAppMonitor {
         }
 
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.10)
         var focusedRef: CFTypeRef?
         var hasTextInput = false
 
@@ -200,6 +208,7 @@ final class FrontmostAppMonitor {
         var windowTitle = ""
         if frontPid > 0 {
             let appElement = AXUIElementCreateApplication(frontPid)
+            AXUIElementSetMessagingTimeout(appElement, 0.10)
             var winRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(
                 appElement,
@@ -219,37 +228,5 @@ final class FrontmostAppMonitor {
         }
 
         return (windowTitle, hasTextInput)
-    }
-
-    private func detectSkydiveWindowVisible(frontAppName: String, frontBundleId: String) -> Bool {
-        let frontLower = frontAppName.lowercased()
-        let bundleLower = frontBundleId.lowercased()
-        if bundleLower.contains("com.openai.chat") ||
-            frontLower.contains("chatgpt") ||
-            frontLower.contains("skydive") {
-            return true
-        }
-
-        guard let infoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return false
-        }
-
-        for info in infoList {
-            let owner = (info[kCGWindowOwnerName as String] as? String)?.lowercased() ?? ""
-            guard owner.contains("chatgpt") || owner.contains("skydive") else { continue }
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            guard alpha > 0.05, layer >= 0 else { continue }
-            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-               let width = (boundsDict["Width"] as? NSNumber)?.doubleValue,
-               let height = (boundsDict["Height"] as? NSNumber)?.doubleValue,
-               width >= 120, height >= 44 {
-                return true
-            }
-        }
-        return false
     }
 }

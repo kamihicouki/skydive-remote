@@ -94,6 +94,13 @@ public enum OverlayWindowClassifier {
         "skycomputeruse"
     ]
 
+    /// Skydive's own top control bar / composer chrome windows (`layer = 104`) that are UI controls,
+    /// NOT on-screen target annotations drawn over the user's apps.
+    private static let excludedSkydiveChromeTitles: Set<String> = [
+        "skydive launcher",
+        "skydive composer backdrop"
+    ]
+
     private static let excludedOwnerNames: Set<String> = [
         "window server",
         "windowserver",
@@ -118,7 +125,9 @@ public enum OverlayWindowClassifier {
         "coreservicesuiagent",
         "japaneseim",
         "kotoeri",
-        "googlejapaneseinput"
+        "googlejapaneseinput",
+        "skydive remote",
+        "skydive-mac-host"
     ]
 
     public static func isSkydiveFamily(
@@ -126,6 +135,13 @@ public enum OverlayWindowClassifier {
         bundleIdentifier: String?,
         title: String?
     ) -> Bool {
+        if VoiceTargetClassifier.isSkydiveRemoteSelf(
+            appName: ownerName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: title
+        ) {
+            return false
+        }
         let ownerLower = ownerName.lowercased()
         let bundleLower = bundleIdentifier?.lowercased() ?? ""
         let titleLower = title?.lowercased() ?? ""
@@ -135,6 +151,14 @@ public enum OverlayWindowClassifier {
             }
         }
         return false
+    }
+
+    public static func isSkydiveControlChromeWindow(title: String?) -> Bool {
+        guard let titleLower = title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !titleLower.isEmpty else {
+            return false
+        }
+        return excludedSkydiveChromeTitles.contains(titleLower)
     }
 
     public static func isSoftwareCursorWindow(
@@ -168,6 +192,18 @@ public enum OverlayWindowClassifier {
             guard win.ownerPID != selfPID else { continue }
             guard win.windowLayer > 0 else { continue }
             guard win.alpha > 0.02 else { continue }
+
+            if VoiceTargetClassifier.isSkydiveRemoteSelf(
+                appName: win.ownerName,
+                bundleIdentifier: win.bundleIdentifier,
+                windowTitle: win.title
+            ) {
+                continue
+            }
+
+            if isSkydiveControlChromeWindow(title: win.title) {
+                continue
+            }
 
             let clipped = win.frame.intersection(displayBounds)
             guard !clipped.isNull, !clipped.isEmpty, clipped.width >= 8.0, clipped.height >= 8.0 else {
@@ -207,15 +243,11 @@ public enum OverlayWindowClassifier {
             }
         }
 
-        // Prefer OpenAI / ChatGPT / Skydive overlay windows whenever at least one is present so
-        // unrelated floating utilities never cause false camera jumps.
         let chosen = !skydiveMatches.isEmpty ? skydiveMatches : fallbackMatches
         return chosen.sorted { $0.windowID < $1.windowID }
     }
 
     /// Converts tightly-bounded overlay windows into normalized `[0, 1]` display rectangles.
-    /// Full-screen canvas windows (`>= 78%` width and height, or `>= 42%` display area) are intentionally
-    /// excluded here because their window frame covers the whole screen and requires pixel-alpha analysis.
     public static func tightNormalizedBounds(
         from windows: [OverlayWindowCandidate],
         displayBounds: CGRect

@@ -96,7 +96,7 @@ struct HostCLIOptions {
 
     static func printUsage() {
         print("""
-        Skydive Remote Mac Host (Adaptive Streaming + QR Setup + Dynamic Mic Switch)
+        Skydive Remote Mac Host v0.9.0 (Adaptive Streaming + QR Setup + Skydive AX Mic Control)
 
         使い方:
           swift run skydive-mac-host [オプション]
@@ -165,7 +165,7 @@ if options.listDevicesOnly {
 }
 
 print("====================================================")
-print(" Skydive Remote Mac Host")
+print(" Skydive Remote Mac Host v0.9.0")
 print("====================================================")
 
 _ = ShortcutInjector.promptAccessibilityIfNeeded()
@@ -210,9 +210,16 @@ let annotationDetector: OverlayAnnotationDetector? = options.detectAnnotations
         debugLogging: options.debugAnnotations
     )
     : nil
-let frontmostMonitor = FrontmostAppMonitor()
+let skydiveController = SkydiveController()
+let frontmostMonitor = FrontmostAppMonitor(skydiveController: skydiveController)
+
 let pttSessionLock = NSLock()
 var isPttSessionActive = false
+var pttGeneration: UInt64 = 0
+var currentPttAutoMute: Bool = true
+var unmutedSkydiveInSession: Bool = false
+var pendingPttReleaseItem: DispatchWorkItem? = nil
+
 let inputQueue = DispatchQueue(label: "jp.solutus.skydive.input", qos: .userInteractive)
 let menuBarController = MenuBarStatusController(enabled: options.enableMenuBar)
 var activePresetName = options.initialPreset.name
@@ -248,6 +255,19 @@ func refreshMenuBarStatus(clientCount: Int? = nil) {
 
 func gracefulShutdown() {
     print("\n[Host] 終了処理中...")
+    pttSessionLock.lock()
+    pendingPttReleaseItem?.cancel()
+    pendingPttReleaseItem = nil
+    let shouldMuteSkydive = isPttSessionActive && currentPttAutoMute
+    let toggledBySession = unmutedSkydiveInSession
+    isPttSessionActive = false
+    unmutedSkydiveInSession = false
+    pttGeneration &+= 1
+    pttSessionLock.unlock()
+
+    if shouldMuteSkydive {
+        skydiveController.muteAfterLiveVoice(toggledBySession: toggledBySession)
+    }
     micSwitcher.restoreImmediately()
     frontmostMonitor.stop()
     setupWindowController.close()
@@ -310,20 +330,69 @@ frontmostMonitor.onActiveTargetChanged = { [weak server] classification in
     server?.broadcastActiveTarget(payload: classification.toWirePayload())
 }
 
-server.onPttStarted = { [weak micSwitcher, weak frontmostMonitor, weak annotationDetector] target in
-    micSwitcher?.activateForPtt()
+server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostMonitor, weak annotationDetector, weak skydiveController] target, autoMute in
     pttSessionLock.lock()
-    let shouldTriggerAutoOpen = !isPttSessionActive
-    isPttSessionActive = true
+    pendingPttReleaseItem?.cancel()
+    pendingPttReleaseItem = nil
+    let isNewSession = !isPttSessionActive
+    if isNewSession {
+        isPttSessionActive = true
+        pttGeneration &+= 1
+        currentPttAutoMute = autoMute
+        unmutedSkydiveInSession = false
+        // Hold BlackHole playback drain briefly so opening speech frames arriving during
+        // the 40-180ms Skydive unmute handshake are buffered rather than lost.
+        blackHoleOutput?.setDrainPaused(true)
+    }
+    let sessionGen = pttGeneration
     pttSessionLock.unlock()
-    guard shouldTriggerAutoOpen else { return }
+
+    guard isNewSession else {
+        micSwitcher?.activateForPtt()
+        return
+    }
+
     inputQueue.async {
-        guard let monitor = frontmostMonitor else { return }
-        let snapshot = monitor.currentSnapshot()
-        if VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: target, snapshot: snapshot) {
-            annotationDetector?.notifyShortcut(.toggleSkydive)
-            ShortcutInjector.perform(.toggleSkydive)
-            print("[TargetRouter] Skydive 未表示のため Control + Space で自動起動しました (target=\(target.rawValue))")
+        defer {
+            blackHoleOutput?.setDrainPaused(false)
+        }
+
+        // 1. Switch macOS default input to BlackHole 2ch SYNCHRONOUSLY before unmuting Skydive
+        let micOutcome = micSwitcher?.activateForPttSync()
+        if micOutcome?.didSwitchJustNow == true {
+            usleep(45_000)
+        }
+
+        pttSessionLock.lock()
+        let stillActive = isPttSessionActive && (pttGeneration == sessionGen)
+        pttSessionLock.unlock()
+        guard stillActive else { return }
+
+        // 2. Ensure OpenAI Skydive is visible and its microphone is UNMUTED (`Unmute microphone · ⌘D` -> active)
+        let shouldDriveSkydive: Bool
+        switch target {
+        case .skydive:
+            shouldDriveSkydive = true
+        case .auto:
+            if let snapshot = frontmostMonitor?.currentSnapshot() {
+                shouldDriveSkydive = (VoiceTargetClassifier.classify(snapshot: snapshot).route == .skydiveAudio)
+            } else {
+                shouldDriveSkydive = true
+            }
+        case .antigravity, .gemini:
+            shouldDriveSkydive = false
+        }
+
+        if shouldDriveSkydive, let ctrl = skydiveController {
+            let result = ctrl.ensureUnmutedForLiveVoice {
+                annotationDetector?.notifyShortcut(.toggleSkydive)
+            }
+            pttSessionLock.lock()
+            if isPttSessionActive && pttGeneration == sessionGen {
+                unmutedSkydiveInSession = result.toggledBySession
+            }
+            pttSessionLock.unlock()
+            frontmostMonitor?.publishCurrentImmediately()
         }
     }
 }
@@ -332,28 +401,98 @@ server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
     blackHoleOutput?.enqueuePCM24kMono(pcm)
 }
 
-server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher] in
+server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveController, weak frontmostMonitor] in
     pttSessionLock.lock()
+    guard isPttSessionActive else {
+        pttSessionLock.unlock()
+        return
+    }
     isPttSessionActive = false
+    let expectedGen = pttGeneration
+    let shouldAutoMute = currentPttAutoMute
+    let toggledBySession = unmutedSkydiveInSession
+    unmutedSkydiveInSession = false
+    pendingPttReleaseItem?.cancel()
+
+    // Ensure drain gate is open so buffered audio finishes playing into BlackHole during the 260ms tail window
+    blackHoleOutput?.setDrainPaused(false)
+
+    let workItem = DispatchWorkItem {
+        pttSessionLock.lock()
+        let abortedByNewSession = isPttSessionActive || (pttGeneration != expectedGen)
+        if !abortedByNewSession {
+            pendingPttReleaseItem = nil
+        }
+        pttSessionLock.unlock()
+        guard !abortedByNewSession else { return }
+
+        if shouldAutoMute {
+            skydiveController?.muteAfterLiveVoice(toggledBySession: toggledBySession)
+        }
+        blackHoleOutput?.flushSilence()
+        micSwitcher?.scheduleRestoreAfterPtt()
+        frontmostMonitor?.publishCurrentImmediately()
+    }
+    pendingPttReleaseItem = workItem
     pttSessionLock.unlock()
-    blackHoleOutput?.flushSilence()
-    micSwitcher?.scheduleRestoreAfterPtt()
+
+    inputQueue.asyncAfter(deadline: .now() + .milliseconds(260), execute: workItem)
 }
 
-server.onVoiceTextRequested = { [weak frontmostMonitor] target, text, submitReturn in
+server.onVoiceTextRequested = { [weak frontmostMonitor, weak skydiveController, weak annotationDetector] target, text, submitReturn in
     inputQueue.async {
-        let switched = frontmostMonitor?.activateTargetApp(target) ?? false
+        let effectiveTarget: VoiceTargetMode
+        if target == .auto, let snapshot = frontmostMonitor?.currentSnapshot() {
+            let classified = VoiceTargetClassifier.classify(snapshot: snapshot)
+            switch classified.resolvedTarget {
+            case "skydive":
+                effectiveTarget = .skydive
+            case "antigravity":
+                effectiveTarget = .antigravity
+            case "gemini":
+                effectiveTarget = .gemini
+            default:
+                effectiveTarget = .auto
+            }
+        } else {
+            effectiveTarget = target
+        }
+
+        if effectiveTarget == .skydive {
+            skydiveController?.injectTextIntoSkydive(text, submitWithReturn: submitReturn) {
+                annotationDetector?.notifyShortcut(.toggleSkydive)
+            }
+            frontmostMonitor?.publishCurrentImmediately()
+            return
+        }
+
+        let switched = frontmostMonitor?.activateTargetApp(effectiveTarget) ?? false
         if switched {
             usleep(180_000)
         }
         RemoteInputInjector.typeText(text, submitWithReturn: submitReturn)
-        print("[TargetRouter] 音声テキスト入力完了 (target=\(target.rawValue), chars=\(text.count), submit=\(submitReturn))")
+        print("[TargetRouter] 音声テキスト入力完了 (target=\(effectiveTarget.rawValue), chars=\(text.count), submit=\(submitReturn))")
     }
 }
 
-server.onShortcutRequested = { [weak annotationDetector] action in
-    annotationDetector?.notifyShortcut(action)
-    ShortcutInjector.perform(action)
+server.onShortcutRequested = { [weak annotationDetector, weak skydiveController, weak frontmostMonitor] action in
+    inputQueue.async {
+        annotationDetector?.notifyShortcut(action)
+        switch action {
+        case .toggleVoice:
+            skydiveController?.toggleMicrophoneManually {
+                annotationDetector?.notifyShortcut(.toggleSkydive)
+            }
+            frontmostMonitor?.publishCurrentImmediately()
+        case .emergencyStop:
+            skydiveController?.stopSkydiveSession()
+            frontmostMonitor?.publishCurrentImmediately()
+        case .toggleSkydive:
+            ShortcutInjector.perform(.toggleSkydive)
+            usleep(120_000)
+            frontmostMonitor?.publishCurrentImmediately()
+        }
+    }
 }
 
 server.onRemoteInputRequested = { [weak capturer] command in
@@ -392,6 +531,10 @@ server.onPresetRequested = { [weak capturer] preset in
     refreshMenuBarStatus()
 }
 
+server.onZoomDetailChanged = { [weak capturer] boosted in
+    capturer?.setZoomDetailBoost(boosted)
+}
+
 server.onKeyframeRequested = { [weak capturer] in
     capturer?.requestKeyframe()
 }
@@ -407,8 +550,22 @@ server.onBackpressureDrop = { [weak capturer] in
 server.onClientCountChanged = { count in
     if count == 0 {
         pttSessionLock.lock()
+        pendingPttReleaseItem?.cancel()
+        pendingPttReleaseItem = nil
+        let wasActive = isPttSessionActive
+        let shouldMute = currentPttAutoMute
+        let toggled = unmutedSkydiveInSession
         isPttSessionActive = false
+        unmutedSkydiveInSession = false
+        pttGeneration &+= 1
         pttSessionLock.unlock()
+
+        if wasActive && shouldMute {
+            inputQueue.async {
+                skydiveController.muteAfterLiveVoice(toggledBySession: toggled)
+            }
+        }
+        blackHoleOutput.flushSilence()
         micSwitcher.restoreImmediately()
     } else {
         frontmostMonitor.publishCurrentImmediately()
@@ -416,14 +573,18 @@ server.onClientCountChanged = { count in
     refreshMenuBarStatus(clientCount: count)
 }
 
-menuBarController.onToggleSkydive = { [weak annotationDetector] in
+menuBarController.onToggleSkydive = { [weak annotationDetector, weak frontmostMonitor] in
     annotationDetector?.notifyShortcut(.toggleSkydive)
     ShortcutInjector.perform(.toggleSkydive)
+    frontmostMonitor?.publishCurrentImmediately()
 }
 
-menuBarController.onEmergencyStop = { [weak annotationDetector] in
+menuBarController.onEmergencyStop = { [weak annotationDetector, weak skydiveController, weak frontmostMonitor] in
     annotationDetector?.notifyShortcut(.emergencyStop)
-    ShortcutInjector.perform(.emergencyStop)
+    inputQueue.async {
+        skydiveController?.stopSkydiveSession()
+        frontmostMonitor?.publishCurrentImmediately()
+    }
 }
 
 menuBarController.onSelectPreset = { [weak capturer] modeKey in
@@ -472,7 +633,7 @@ if let setupURL = setupHttpServer.currentSetupURL() {
     print("[Setup] Android クイックセットアップ URL (QR): \(setupURL)")
 }
 if micSwitcher.isEnabled {
-    print("[MicSwitch] 透過的マイク自動切替: 有効（普段のマイクのまま使用可。Android PTT押下中のみ '\(blackHoleOutput.targetDeviceName)' へ自動切替）")
+    print("[MicSwitch] 透過的マイク自動切替: 有効（普段のマイクのまま使用可。Android PTT押下中のみ '\(blackHoleOutput.targetDeviceName)' へ同期切替＋Skydive 自動ミュート解除）")
 } else if blackHoleReady {
     print("[Tip] macOS の「システム設定 → サウンド → 入力」を '\(blackHoleOutput.targetDeviceName)' に設定した状態で ChatGPT Skydive を起動してください。")
 }

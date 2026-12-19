@@ -103,6 +103,8 @@ class SkydiveRelayClient(
     private var authToken: String = ""
     @Volatile
     private var desiredQualityMode: StreamQualityMode = StreamQualityMode.AUTO_ADAPTIVE
+    @Volatile
+    private var zoomDetailWanted: Boolean = false
 
     private val adpcmEncodeLock = Any()
     private val adpcmDecodeLock = Any()
@@ -150,6 +152,12 @@ class SkydiveRelayClient(
 
     private val _hostSupportsVoiceTargets = MutableStateFlow(false)
     val hostSupportsVoiceTargets: StateFlow<Boolean> = _hostSupportsVoiceTargets.asStateFlow()
+
+    private val _hostSupportsSkydiveMicCtrl = MutableStateFlow(false)
+    val hostSupportsSkydiveMicCtrl: StateFlow<Boolean> = _hostSupportsSkydiveMicCtrl.asStateFlow()
+
+    private val _hostSupportsZoomDetail = MutableStateFlow(false)
+    val hostSupportsZoomDetail: StateFlow<Boolean> = _hostSupportsZoomDetail.asStateFlow()
 
     private val _macActiveTarget = MutableStateFlow(MacActiveTarget.Unknown)
     val macActiveTarget: StateFlow<MacActiveTarget> = _macActiveTarget.asStateFlow()
@@ -225,6 +233,14 @@ class SkydiveRelayClient(
         }
     }
 
+    fun setZoomDetailWanted(wanted: Boolean) {
+        if (zoomDetailWanted == wanted) return
+        zoomDetailWanted = wanted
+        if (_status.value == ConnectionStatus.CONNECTED && _hostSupportsZoomDetail.value) {
+            sendNegotiatedStreamConfig()
+        }
+    }
+
     fun updateStatusMessage(message: String) {
         _statusMessage.value = message
     }
@@ -276,6 +292,8 @@ class SkydiveRelayClient(
                 _hostSupportsAdpcmAudio.value = false
                 _hostSupportsH264.value = false
                 _hostSupportsVoiceTargets.value = false
+                _hostSupportsSkydiveMicCtrl.value = false
+                _hostSupportsZoomDetail.value = false
                 _macActiveTarget.value = MacActiveTarget.Unknown
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
@@ -319,7 +337,6 @@ class SkydiveRelayClient(
                     }
 
                     0x05 -> {
-                        // 5-byte cursor-only update on static screen (zero bitmap decode overhead)
                         if (raw.size >= 5) {
                             val cxRaw = ((raw[1].toInt() and 0xFF) shl 8) or (raw[2].toInt() and 0xFF)
                             val cyRaw = ((raw[3].toInt() and 0xFF) shl 8) or (raw[4].toInt() and 0xFF)
@@ -336,7 +353,6 @@ class SkydiveRelayClient(
                     }
 
                     0x06 -> {
-                        // Hardware H.264 Annex-B packet: [0x06][flags][cx_hi][cx_lo][cy_hi][cy_lo][nalus...]
                         if (raw.size > 6) {
                             val isKeyframe = (raw[1].toInt() and 0x01) != 0
                             val cxRaw = ((raw[2].toInt() and 0xFF) shl 8) or (raw[3].toInt() and 0xFF)
@@ -353,7 +369,6 @@ class SkydiveRelayClient(
                     }
 
                     0x07 -> {
-                        // 4:1 IMA-ADPCM compressed 24kHz mono system audio
                         if (raw.size > 1 + ImaAdpcmCodec.BLOCK_HEADER_SIZE) {
                             val pcmBytes = synchronized(adpcmDecodeLock) {
                                 systemAdpcmDecoder.decodeToPcmBytes(raw, 1, raw.size - 1)
@@ -379,6 +394,8 @@ class SkydiveRelayClient(
                             var supportsAdpcm = false
                             var supportsH264 = false
                             var supportsVoiceTargets = false
+                            var supportsSkydiveMicCtrl = false
+                            var supportsZoomDetail = false
                             if (caps != null) {
                                 for (i in 0 until caps.length()) {
                                     when (caps.optString(i)) {
@@ -387,6 +404,8 @@ class SkydiveRelayClient(
                                         "adpcm_audio_v1" -> supportsAdpcm = true
                                         "h264_v1" -> supportsH264 = true
                                         "voice_targets_v1" -> supportsVoiceTargets = true
+                                        "skydive_mic_ctrl_v1" -> supportsSkydiveMicCtrl = true
+                                        "zoom_detail_v1" -> supportsZoomDetail = true
                                     }
                                 }
                             }
@@ -395,6 +414,8 @@ class SkydiveRelayClient(
                             _hostSupportsAdpcmAudio.value = supportsAdpcm
                             _hostSupportsH264.value = supportsH264
                             _hostSupportsVoiceTargets.value = supportsVoiceTargets
+                            _hostSupportsSkydiveMicCtrl.value = supportsSkydiveMicCtrl
+                            _hostSupportsZoomDetail.value = supportsZoomDetail
 
                             val authRequired = json.optBoolean("authRequired", false)
                             if (authRequired) {
@@ -429,7 +450,9 @@ class SkydiveRelayClient(
                                 appName = json.optString("appName", ""),
                                 windowTitle = json.optString("windowTitle", ""),
                                 hasTextInput = json.optBoolean("hasTextInput", false),
-                                skydiveVisible = json.optBoolean("skydiveVisible", false)
+                                skydiveVisible = json.optBoolean("skydiveVisible", false),
+                                skydiveOverlayState = json.optString("skydiveOverlayState", "hidden"),
+                                skydiveMicState = json.optString("skydiveMicState", "unknown")
                             )
                         }
 
@@ -499,7 +522,6 @@ class SkydiveRelayClient(
 
     private fun enqueueH264Packet(packet: RawH264Packet) {
         if (queuedH264Frames.get() > 20) {
-            // Drain stale frames and request immediate IDR recovery so video latency never builds up
             while (h264DecodeChannel.tryReceive().isSuccess) {
                 queuedH264Frames.decrementAndGet()
             }
@@ -531,11 +553,11 @@ class SkydiveRelayClient(
                 put("adpcmAudio", _hostSupportsAdpcmAudio.value)
                 put("videoCodec", if (enableH264) "h264" else "jpeg")
                 put("preset", mode.wirePreset)
+                put("zoomDetail", zoomDetailWanted && mode != StreamQualityMode.MOBILE_SAVER)
                 if (authToken.isNotEmpty()) put("token", authToken)
             }
             ws.send(config.toString())
         } else {
-            // Backward compatibility for pre-v0.6 Mac hosts
             val fallbackPreset = if (mode == StreamQualityMode.MOBILE_SAVER) "mobile" else "lan"
             sendPreset(fallbackPreset)
         }
@@ -577,6 +599,8 @@ class SkydiveRelayClient(
         _hostSupportsAdpcmAudio.value = false
         _hostSupportsH264.value = false
         _hostSupportsVoiceTargets.value = false
+        _hostSupportsSkydiveMicCtrl.value = false
+        _hostSupportsZoomDetail.value = false
         _macActiveTarget.value = MacActiveTarget.Unknown
         _fps.value = 0
         _rttMs.value = null
@@ -591,13 +615,14 @@ class SkydiveRelayClient(
         resetStreamMetrics()
     }
 
-    fun sendPttStart(target: String = "skydive", autoSubmit: Boolean = true) {
+    fun sendPttStart(target: String = "skydive", autoSubmit: Boolean = true, autoMute: Boolean = true) {
         val ws = webSocket ?: return
         if (_status.value != ConnectionStatus.CONNECTED) return
         val payload = JSONObject().apply {
             put("type", "ptt_start")
             put("target", target)
             put("autoSubmit", autoSubmit)
+            put("autoMute", autoMute)
             if (authToken.isNotEmpty()) put("token", authToken)
         }
         ws.send(payload.toString())

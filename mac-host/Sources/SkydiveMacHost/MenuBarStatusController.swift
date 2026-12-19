@@ -285,7 +285,7 @@ final class MenuBarStatusController: NSObject {
         menu.addItem(toggleItem)
 
         let stopItem = NSMenuItem(
-            title: "緊急停止 (Esc×2)",
+            title: "Skydive 緊急停止 (⇧⌘.)",
             action: #selector(handleEmergencyStop(_:)),
             keyEquivalent: ""
         )

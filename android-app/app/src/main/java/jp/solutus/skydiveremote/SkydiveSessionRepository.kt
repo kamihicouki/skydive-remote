@@ -23,6 +23,8 @@ import jp.solutus.skydiveremote.tracking.FollowMode
 import jp.solutus.skydiveremote.voice.AndroidSpeechDictationEngine
 import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
 import jp.solutus.skydiveremote.voice.MacActiveTarget
+import jp.solutus.skydiveremote.voice.MicTriggerMode
+import jp.solutus.skydiveremote.voice.SkydiveInputMode
 import jp.solutus.skydiveremote.voice.VoiceTarget
 import jp.solutus.skydiveremote.voice.VoiceTargetRouter
 import kotlinx.coroutines.CoroutineScope
@@ -40,7 +42,7 @@ import kotlin.random.Random
 /**
  * Application-scoped shared session holding the WebSocket relay, audio engine, Bonjour discovery,
  * saved LAN/Tailscale connection profiles, adaptive H.264/JPEG + IMA-ADPCM streaming modes,
- * remote pointer/text controls, and Foreground Service.
+ * Hold/Toggle mic trigger control, Skydive live-voice/text routing, expanded zoom state, and Foreground Service.
  */
 class SkydiveSessionRepository(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("skydive_remote_prefs", Context.MODE_PRIVATE)
@@ -97,8 +99,21 @@ class SkydiveSessionRepository(private val appContext: Context) {
     )
     val selectedVoiceTarget: StateFlow<VoiceTarget> = _selectedVoiceTarget.asStateFlow()
 
+    private val _micTriggerMode = MutableStateFlow(
+        MicTriggerMode.fromPref(prefs.getString("mic_trigger_mode", null))
+    )
+    val micTriggerMode: StateFlow<MicTriggerMode> = _micTriggerMode.asStateFlow()
+
+    private val _skydiveInputMode = MutableStateFlow(
+        SkydiveInputMode.fromPref(prefs.getString("skydive_input_mode", null))
+    )
+    val skydiveInputMode: StateFlow<SkydiveInputMode> = _skydiveInputMode.asStateFlow()
+
     private val _voiceAutoSubmit = MutableStateFlow(prefs.getBoolean("voice_auto_submit", true))
     val voiceAutoSubmit: StateFlow<Boolean> = _voiceAutoSubmit.asStateFlow()
+
+    private val _isViewportExpanded = MutableStateFlow(false)
+    val isViewportExpanded: StateFlow<Boolean> = _isViewportExpanded.asStateFlow()
 
     private val _sttPartialText = MutableStateFlow("")
     val sttPartialText: StateFlow<String> = _sttPartialText.asStateFlow()
@@ -263,7 +278,6 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val parsed = PairingUriParser.parse(rawUri) ?: return false
         val baseLabel = parsed.hostName.ifBlank { "MacBook" }
 
-        // Persist Tailscale backup profile first (if provided) so fallback switching works automatically
         parsed.tailscaleEndpoint?.let { tsEndpoint ->
             profileStore.recordSuccessfulConnection(
                 endpoint = tsEndpoint,
@@ -488,9 +502,36 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     fun selectVoiceTarget(target: VoiceTarget) {
         if (_selectedVoiceTarget.value == target) return
+        if (_isPttHeld.value) {
+            onPttReleased()
+        }
         _selectedVoiceTarget.value = target
         prefs.edit().putString("voice_target", target.wireKey).apply()
         showActionFeedback("送信先: ${target.label}（${target.description}）")
+    }
+
+    fun cycleVoiceTarget() {
+        selectVoiceTarget(_selectedVoiceTarget.value.next())
+    }
+
+    fun toggleMicTriggerMode() {
+        if (_isPttHeld.value) {
+            onPttReleased()
+        }
+        val next = _micTriggerMode.value.next()
+        _micTriggerMode.value = next
+        prefs.edit().putString("mic_trigger_mode", next.prefKey).apply()
+        showActionFeedback(next.toastDescription)
+    }
+
+    fun toggleSkydiveInputMode() {
+        if (_isPttHeld.value) {
+            onPttReleased()
+        }
+        val next = _skydiveInputMode.value.next()
+        _skydiveInputMode.value = next
+        prefs.edit().putString("skydive_input_mode", next.prefKey).apply()
+        showActionFeedback(next.toastDescription)
     }
 
     fun toggleVoiceAutoSubmit() {
@@ -500,17 +541,49 @@ class SkydiveSessionRepository(private val appContext: Context) {
         showActionFeedback(if (next) "Enter自動送信: ON" else "Enter自動送信: OFF（入力のみ）")
     }
 
+    fun toggleViewportExpanded() {
+        setViewportExpanded(!_isViewportExpanded.value)
+    }
+
+    fun setViewportExpanded(expanded: Boolean) {
+        if (_isViewportExpanded.value == expanded) return
+        _isViewportExpanded.value = expanded
+        showActionFeedback(if (expanded) "画面拡大表示モード（ピンチ・ダブルタップで最大6倍拡大）" else "標準分割モードに戻りました")
+    }
+
+    fun setZoomDetailWanted(wanted: Boolean) {
+        relayClient.setZoomDetailWanted(wanted)
+    }
+
+    fun onMicToggleTapped() {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        if (_isPttHeld.value) {
+            onPttReleased()
+        } else {
+            onPttPressed()
+        }
+    }
+
     fun onPttPressed() {
         if (connectionStatus.value != ConnectionStatus.CONNECTED) return
         if (_isPttHeld.value) return
-        val route = VoiceTargetRouter.resolve(_selectedVoiceTarget.value, macActiveTarget.value)
+        val route = VoiceTargetRouter.resolve(
+            selected = _selectedVoiceTarget.value,
+            macTarget = macActiveTarget.value,
+            skydiveInputMode = _skydiveInputMode.value
+        )
+        val isToggleMode = (_micTriggerMode.value == MicTriggerMode.TOGGLE)
         activePttRoute = route
         _isPttHeld.value = true
 
         when (route) {
             is EffectiveVoiceRoute.SkydiveAudio -> {
                 _sttPartialText.value = ""
-                relayClient.sendPttStart(target = route.wireTarget, autoSubmit = _voiceAutoSubmit.value)
+                relayClient.sendPttStart(
+                    target = route.wireTarget,
+                    autoSubmit = _voiceAutoSubmit.value,
+                    autoMute = true
+                )
                 audioEngine.setPttPressed(true)
             }
 
@@ -521,6 +594,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
                 val targetDisplay = route.displayTargetName
                 val submit = _voiceAutoSubmit.value
                 speechDictationEngine.startListening(
+                    continuousUntilStopped = isToggleMode,
                     onPartial = { partial ->
                         scope.launch { _sttPartialText.value = partial }
                     },
@@ -529,6 +603,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
                     },
                     onFinal = { finalText ->
                         scope.launch {
+                            _isPttHeld.value = false
+                            activePttRoute = null
                             _sttPartialText.value = ""
                             audioEngine.suspendMicForSpeechRecognizer(
                                 suspended = false,
@@ -536,13 +612,15 @@ class SkydiveSessionRepository(private val appContext: Context) {
                             )
                             if (connectionStatus.value == ConnectionStatus.CONNECTED) {
                                 relayClient.sendVoiceText(targetWire, finalText, submit)
-                                val preview = if (finalText.length > 20) finalText.take(20) + "…" else finalText
+                                val preview = if (finalText.length > 22) finalText.take(22) + "…" else finalText
                                 showActionFeedback("$targetDisplay へ送信: 「$preview」")
                             }
                         }
                     },
                     onError = { message ->
                         scope.launch {
+                            _isPttHeld.value = false
+                            activePttRoute = null
                             _sttPartialText.value = ""
                             audioEngine.suspendMicForSpeechRecognizer(
                                 suspended = false,
@@ -624,8 +702,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
         val next = !_isRemoteTouchEnabled.value
         _isRemoteTouchEnabled.value = next
         showActionFeedback(
-            if (next) "タッチ操作オン（タップ=クリック / 長押し=右クリック / ドラッグ=スクロール）"
-            else "タッチ操作オフ（視点パン・ピンチズーム）"
+            if (next) "タッチ操作オン（1本指=クリック/スクロール · 2本指ピンチ=拡大）"
+            else "タッチ操作オフ（視点パン・ピンチズーム・ダブルタップ拡大）"
         )
     }
 
@@ -680,7 +758,17 @@ class SkydiveSessionRepository(private val appContext: Context) {
             return false
         }
         relayClient.sendShortcut("toggle_skydive")
-        showActionFeedback("⌃Space を送信しました")
+        showActionFeedback("⌃Space (Skydive表示切替) を送信しました")
+        return true
+    }
+
+    fun triggerToggleSkydiveMic(): Boolean {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のため送信できません")
+            return false
+        }
+        relayClient.sendShortcut("toggle_voice")
+        showActionFeedback("Skydive マイク切替 (⌘D) を送信しました")
         return true
     }
 
@@ -690,7 +778,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
             return false
         }
         relayClient.sendShortcut("emergency_stop")
-        showActionFeedback("緊急停止 (Esc×2) を送信しました")
+        showActionFeedback("緊急停止 (⇧⌘.) を送信しました")
         return true
     }
 

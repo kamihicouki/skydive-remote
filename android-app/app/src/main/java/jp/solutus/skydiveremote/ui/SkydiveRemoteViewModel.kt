@@ -11,6 +11,8 @@ import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
 import jp.solutus.skydiveremote.voice.MacActiveTarget
+import jp.solutus.skydiveremote.voice.MicTriggerMode
+import jp.solutus.skydiveremote.voice.SkydiveInputMode
 import jp.solutus.skydiveremote.voice.VoiceTarget
 import kotlinx.coroutines.flow.StateFlow
 
@@ -37,7 +39,10 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val reconnectAttempt: StateFlow<Int> = repository.reconnectAttempt
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
     val selectedVoiceTarget: StateFlow<VoiceTarget> = repository.selectedVoiceTarget
+    val micTriggerMode: StateFlow<MicTriggerMode> = repository.micTriggerMode
+    val skydiveInputMode: StateFlow<SkydiveInputMode> = repository.skydiveInputMode
     val voiceAutoSubmit: StateFlow<Boolean> = repository.voiceAutoSubmit
+    val isViewportExpanded: StateFlow<Boolean> = repository.isViewportExpanded
     val macActiveTarget: StateFlow<MacActiveTarget> = repository.macActiveTarget
     val sttPartialText: StateFlow<String> = repository.sttPartialText
     val followMode: StateFlow<FollowMode> = repository.followMode
@@ -57,7 +62,14 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun connect(endpointOverride: String? = null) = repository.connect(endpointOverride)
     fun disconnect() = repository.disconnect()
     fun selectVoiceTarget(target: VoiceTarget) = repository.selectVoiceTarget(target)
+    fun cycleVoiceTarget() = repository.cycleVoiceTarget()
+    fun toggleMicTriggerMode() = repository.toggleMicTriggerMode()
+    fun toggleSkydiveInputMode() = repository.toggleSkydiveInputMode()
     fun toggleVoiceAutoSubmit() = repository.toggleVoiceAutoSubmit()
+    fun toggleViewportExpanded() = repository.toggleViewportExpanded()
+    fun setViewportExpanded(expanded: Boolean) = repository.setViewportExpanded(expanded)
+    fun setZoomDetailWanted(wanted: Boolean) = repository.setZoomDetailWanted(wanted)
+    fun onMicToggleTapped() = repository.onMicToggleTapped()
     fun onPttPressed() = repository.onPttPressed()
     fun onPttReleased() = repository.onPttReleased()
     fun cycleFollowMode() { repository.cycleFollowMode() }
@@ -73,5 +85,6 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun cycleStreamQualityMode() { repository.cycleStreamQualityMode() }
     fun toggleSpeakerMute() = repository.toggleSpeakerMute()
     fun triggerToggleSkydive() { repository.triggerToggleSkydive() }
+    fun triggerToggleSkydiveMic() { repository.triggerToggleSkydiveMic() }
     fun triggerEmergencyStop() { repository.triggerEmergencyStop() }
 }
