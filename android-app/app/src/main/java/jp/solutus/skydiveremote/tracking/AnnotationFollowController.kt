@@ -173,11 +173,12 @@ object ViewportTransformCalculator {
         val targetOffsetY: Float
 
         if (isManualZoomOverride) {
-            targetOffsetX = manualOffsetX.coerceIn(-maxPanX, maxPanX)
-            targetOffsetY = if (scaledH <= cH) {
+            val headroom = if (targetScale > 1.25f) 56f else 0f
+            targetOffsetX = manualOffsetX.coerceIn(-(maxPanX + headroom), maxPanX + headroom)
+            targetOffsetY = if (scaledH <= cH && targetScale <= 1.25f) {
                 (cH - scaledH) / 2f
             } else {
-                manualOffsetY.coerceIn(-maxPanY, maxPanY)
+                manualOffsetY.coerceIn(-(maxPanY + headroom), maxPanY + headroom)
             }
         } else {
             when (autoFocusTarget) {

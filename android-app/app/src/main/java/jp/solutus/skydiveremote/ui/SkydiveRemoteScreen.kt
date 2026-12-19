@@ -622,7 +622,7 @@ private fun RemoteControlsPanel(
                 highlighted = followHighlighted,
                 enabled = true,
                 onClick = onCycleFollowMode,
-                modifier = Modifier.weight(1.12f)
+                modifier = Modifier.weight(1.26f)
             )
             QuickActionButton(
                 label = "⌃Space",
@@ -630,7 +630,7 @@ private fun RemoteControlsPanel(
                 active = macActiveTarget.skydiveOverlayState == "active_composer",
                 enabled = isConnected,
                 onClick = onToggleSkydive,
-                modifier = Modifier.weight(0.88f)
+                modifier = Modifier.weight(0.82f)
             )
             QuickActionButton(
                 label = if (macActiveTarget.isSkydiveMicUnmuted) "⌘D ON" else "⌘D マイク",
@@ -638,7 +638,7 @@ private fun RemoteControlsPanel(
                 active = macActiveTarget.isSkydiveMicUnmuted,
                 enabled = isConnected,
                 onClick = onToggleSkydiveMic,
-                modifier = Modifier.weight(0.95f)
+                modifier = Modifier.weight(0.92f)
             )
             FilledTonalButton(
                 onClick = onEmergencyStop,

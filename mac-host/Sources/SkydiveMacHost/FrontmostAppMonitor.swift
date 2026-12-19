@@ -111,7 +111,7 @@ final class FrontmostAppMonitor {
                 return true
             }
             if let app = state.app, !app.isActive {
-                return app.activate(options: [.activateIgnoringOtherApps])
+                return AppActivationHelper.activate(app)
             }
             return false
 
@@ -124,7 +124,7 @@ final class FrontmostAppMonitor {
                 let bid = app.bundleIdentifier?.lowercased() ?? ""
                 return name.contains("antigravity") || bid.contains("antigravity")
             }) {
-                let ok = running.activate(options: [.activateIgnoringOtherApps])
+                let ok = AppActivationHelper.activate(running)
                 print("[TargetRouter] Antigravity を前面化しました (activated=\(ok))")
                 return ok
             }
@@ -146,7 +146,7 @@ final class FrontmostAppMonitor {
                 let bid = app.bundleIdentifier?.lowercased() ?? ""
                 return name.contains("gemini") || bid.contains("gemini")
             }) {
-                let ok = geminiApp.activate(options: [.activateIgnoringOtherApps])
+                let ok = AppActivationHelper.activate(geminiApp)
                 print("[TargetRouter] Gemini アプリを前面化しました (activated=\(ok))")
                 return ok
             }
@@ -162,7 +162,7 @@ final class FrontmostAppMonitor {
                 if let browser = runningApps.first(where: {
                     $0.bundleIdentifier?.caseInsensitiveCompare(browserBid) == .orderedSame
                 }) {
-                    let ok = browser.activate(options: [.activateIgnoringOtherApps])
+                    let ok = AppActivationHelper.activate(browser)
                     print("[TargetRouter] ブラウザ (\(browser.localizedName ?? browserBid)) を前面化しました (activated=\(ok))")
                     return ok
                 }

@@ -152,8 +152,9 @@ internal fun MacDisplayViewport(
 
     fun clampManualOffset(scale: Float, rawOffset: Offset): Offset {
         if (scale <= 1.02f) return Offset.Zero
-        val maxPanX = ((latestDrawnW * scale - latestContainerW) / 2f).coerceAtLeast(0f)
-        val maxPanY = ((latestDrawnH * scale - latestContainerH) / 2f).coerceAtLeast(0f)
+        val toolbarHeadroom = if (scale > 1.25f) 56f else 0f
+        val maxPanX = (((latestDrawnW * scale - latestContainerW) / 2f) + toolbarHeadroom).coerceAtLeast(0f)
+        val maxPanY = (((latestDrawnH * scale - latestContainerH) / 2f) + toolbarHeadroom).coerceAtLeast(0f)
         return Offset(
             x = rawOffset.x.coerceIn(-maxPanX, maxPanX),
             y = rawOffset.y.coerceIn(-maxPanY, maxPanY)

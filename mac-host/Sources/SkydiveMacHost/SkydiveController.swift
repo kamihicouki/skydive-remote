@@ -5,14 +5,6 @@ import ApplicationServices
 import SkydiveAnnotationCore
 
 /// Dedicated controller for OpenAI Skydive (`com.openai.sky.dive` / `/Users/d/.codex/skydive/Skydive.app`).
-///
-/// Inspects Skydive's live window list and Accessibility (`AXUIElement`) hierarchy to:
-/// 1. Accurately distinguish `"Skydive Launcher"` passive pill vs expanded active composer vs our own `Skydive Remote`.
-/// 2. Read the exact microphone button state (`Unmute microphone · ⌘D` vs `Mute microphone · ⌘D`).
-/// 3. Reliably unmute Skydive on Push-to-Talk start (after `BlackHole 2ch` is active) and auto-mute on release
-///    without double-toggling `⌘D` or misfiring `⌘D` into Antigravity (`Split Pane Right`).
-/// 4. Support direct text dictation into Skydive's `"Control computer"` input field (`Enter` optional).
-/// 5. Stop active Skydive computer-use tasks cleanly via `AXPress("Stop Skydive")` / `⇧⌘.`.
 final class SkydiveController {
     struct LiveState {
         let app: NSRunningApplication?
@@ -176,7 +168,7 @@ final class SkydiveController {
             }
         }
 
-        // 4. Tier 3: Single-fire verified Command + D targeted to Skydive (never double-toggled, never sent to Antigravity)
+        // 4. Tier 3: Single-fire verified Command + D targeted to Skydive
         if sendSingleSafeCommandD(to: state, desiredState: .unmuted) {
             let after = inspectLiveState()
             print("[SkydiveCtrl] Command + D で Skydive マイク切替を実行完了 (postMicState=\(after.micState.rawValue))")
@@ -283,7 +275,6 @@ final class SkydiveController {
             state = inspectLiveState()
         }
 
-        // Mute live voice mic if unmuted so Typing mode handles input cleanly
         if state.micState == .unmuted {
             if let micBtn = state.micButton {
                 _ = AXUIElementPerformAction(micBtn, kAXPressAction as CFString)
@@ -296,8 +287,8 @@ final class SkydiveController {
         }
 
         if let app = state.app {
-            _ = app.activate(options: [.activateIgnoringOtherApps])
-            usleep(60_000)
+            _ = AppActivationHelper.activate(app)
+            usleep(45_000)
         }
 
         var focused = state.isTextFieldFocused
@@ -582,13 +573,10 @@ final class SkydiveController {
         return arr
     }
 
-    /// Sends AT MOST ONE effective `⌘D` toggle to Skydive, verifying AX state after `postToPid`
-    /// BEFORE attempting app activation + global HID `⌘D` so we NEVER double-toggle Unmute -> Mute!
     @discardableResult
     private func sendSingleSafeCommandD(to state: LiveState, desiredState: SkydiveMicState?) -> Bool {
         guard state.pid > 0 else { return false }
 
-        // Step A: Direct PID-isolated Command + D (zero window focus change, zero Antigravity risk)
         ShortcutInjector.postKeyStrokeToPid(state.pid, keyCode: 2, flags: .maskCommand)
         usleep(85_000)
 
@@ -600,15 +588,13 @@ final class SkydiveController {
             return true
         }
 
-        // Step B: If PID-targeted event did not toggle the SwiftUI/AppKit shortcut responder,
-        // activate Skydive and post a single global HID Command + D ONLY after verifying frontmost app is Skydive.
         if let app = state.app {
-            _ = app.activate(options: [.activateIgnoringOtherApps])
+            _ = AppActivationHelper.activate(app)
             for _ in 0..<4 {
-                usleep(30_000)
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == state.pid {
                     break
                 }
+                usleep(25_000)
             }
         }
 

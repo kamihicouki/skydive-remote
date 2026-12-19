@@ -1,5 +1,5 @@
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import CoreMedia
 import CoreVideo
 import CoreImage
@@ -76,7 +76,7 @@ struct StreamPreset: Equatable {
 /// - `H264HardwareEncoder`: low-latency `VideoToolbox` Annex-B hardware video streaming (`0x06`)
 /// - `zoomDetailBoost`: temporarily boosts capture sharpness to 1920px while Android viewport is zoomed in
 /// - Automatic `SCStream` recovery across display sleep/wake and resolution changes
-final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
+final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     var onVideoFrame: ((_ jpegData: Data, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
     var onCursorOnlyFrame: ((_ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
     var onH264Frame: ((_ annexBData: Data, _ isKeyframe: Bool, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
@@ -328,7 +328,7 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             handleScreenSample(sampleBuffer)
         case .audio:
             handleAudioSample(sampleBuffer)
-        @unknown default:
+        default:
             break
         }
     }

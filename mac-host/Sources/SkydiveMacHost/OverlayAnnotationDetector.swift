@@ -1,5 +1,5 @@
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -8,7 +8,7 @@ import SkydiveAnnotationCore
 /// Monitors macOS `windowLayer > 0` overlay windows on the captured display using public
 /// CoreGraphics (`CGWindowListCopyWindowInfo`) and ScreenCaptureKit (`SCContentFilter(display:including:)`)
 /// APIs to locate Skydive on-screen annotations without relying on private OpenAI protocols.
-final class OverlayAnnotationDetector: NSObject, SCStreamOutput, SCStreamDelegate {
+final class OverlayAnnotationDetector: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     var onAnnotationPayload: (([String: Any], AnnotationTarget) -> Void)?
 
     private let strictOpenAIOnly: Bool
