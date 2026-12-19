@@ -330,7 +330,7 @@ frontmostMonitor.onActiveTargetChanged = { [weak server] classification in
     server?.broadcastActiveTarget(payload: classification.toWirePayload())
 }
 
-server.onPttStarted = { [weak micSwitcher, weak frontmostMonitor, weak annotationDetector, weak skydiveController] target, autoMute in
+server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostMonitor, weak annotationDetector, weak skydiveController] target, autoMute in
     pttSessionLock.lock()
     pendingPttReleaseItem?.cancel()
     pendingPttReleaseItem = nil
@@ -340,6 +340,9 @@ server.onPttStarted = { [weak micSwitcher, weak frontmostMonitor, weak annotatio
         pttGeneration &+= 1
         currentPttAutoMute = autoMute
         unmutedSkydiveInSession = false
+        // Hold BlackHole playback drain briefly so opening speech frames arriving during
+        // the 40-180ms Skydive unmute handshake are buffered rather than lost.
+        blackHoleOutput?.setDrainPaused(true)
     }
     let sessionGen = pttGeneration
     pttSessionLock.unlock()
@@ -350,6 +353,10 @@ server.onPttStarted = { [weak micSwitcher, weak frontmostMonitor, weak annotatio
     }
 
     inputQueue.async {
+        defer {
+            blackHoleOutput?.setDrainPaused(false)
+        }
+
         // 1. Switch macOS default input to BlackHole 2ch SYNCHRONOUSLY before unmuting Skydive
         let micOutcome = micSwitcher?.activateForPttSync()
         if micOutcome?.didSwitchJustNow == true {
@@ -407,8 +414,9 @@ server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveCo
     unmutedSkydiveInSession = false
     pendingPttReleaseItem?.cancel()
 
-    // Allow 260 ms for the final spoken syllables in BlackHoleAudioOutput's ring buffer to play through
-    // before muting Skydive, flushing silence, and restoring the user's normal Mac microphone.
+    // Ensure drain gate is open so buffered audio finishes playing into BlackHole during the 260ms tail window
+    blackHoleOutput?.setDrainPaused(false)
+
     let workItem = DispatchWorkItem {
         pttSessionLock.lock()
         let abortedByNewSession = isPttSessionActive || (pttGeneration != expectedGen)

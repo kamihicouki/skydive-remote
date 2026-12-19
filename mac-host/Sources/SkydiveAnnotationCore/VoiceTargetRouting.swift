@@ -143,12 +143,8 @@ public struct ActiveTargetClassification: Equatable {
 /// Pure, unit-testable parser for OpenAI Skydive (`com.openai.sky.dive`) Accessibility elements
 /// and `"Skydive Launcher"` window fallback coordinates.
 public enum SkydiveAccessibilityParser {
-    /// Parses a button's AX labels (`AXDescription`, `AXTitle`, `AXHelp`, `AXIdentifier`) to determine
-    /// whether it is Skydive's microphone toggle button (`⌘D`) and its current mute state.
-    ///
-    /// Note: `"Unmute microphone · ⌘D"` means the microphone is CURRENTLY `.muted`,
-    /// whereas `"Mute microphone · ⌘D"` means the microphone is CURRENTLY `.unmuted`.
-    /// Must check `"unmute"` / `"解除"` BEFORE `"mute"` to avoid substring false positives!
+    /// Parses a button's AX labels (`AXDescription`, `AXTitle`, `AXHelp`, `AXIdentifier`, plus child `AXImage`)
+    /// to determine whether it is Skydive's microphone toggle button (`⌘D`) and its current mute state.
     public static func classifyMicButton(labels: [String]) -> SkydiveMicState? {
         let joined = labels
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -156,10 +152,11 @@ public enum SkydiveAccessibilityParser {
             .joined(separator: " | ")
         guard !joined.isEmpty else { return nil }
 
-        // 1. Check "unmute" / "ミュート解除" FIRST ("unmute" contains "mute" as a substring!)
+        // 1. Check "unmute" / "ミュート解除" / "mic.slash" FIRST ("unmute" contains "mute"!)
         if joined.contains("unmute") ||
             joined.contains("ミュートを解除") ||
             joined.contains("ミュート解除") ||
+            joined.contains("mic.slash") ||
             joined.contains("start voice") ||
             joined.contains("音声入力を開始") ||
             joined.contains("音声を開始") {
@@ -181,22 +178,23 @@ public enum SkydiveAccessibilityParser {
     }
 
     /// Matches generic microphone / voice trigger buttons on the collapsed `"Skydive Launcher"` pill
-    /// where the tooltip may simply say `"Microphone"`, `"Speak"`, `"Voice"`, or `"マイク"`.
+    /// where the tooltip or SF Symbol child may simply say `"Microphone"`, `"mic"`, `"Speak"`, or `"マイク"`.
     public static func isGenericMicTrigger(labels: [String]) -> Bool {
-        let joined = labels
+        let normalized = labels
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
-            .joined(separator: " | ")
-        guard !joined.isEmpty else { return false }
+        guard !normalized.isEmpty else { return false }
         if isStopSkydiveButton(labels: labels) || isCloseButton(labels: labels) {
             return false
         }
+        let joined = normalized.joined(separator: " | ")
         return joined.contains("microphone") ||
             joined.contains("マイク") ||
-            joined == "voice" ||
-            joined == "speak" ||
             joined.contains("speak to skydive") ||
-            joined.contains("⌘d")
+            joined.contains("⌘d") ||
+            normalized.contains(where: {
+                $0 == "voice" || $0 == "speak" || $0 == "mic" || $0 == "mic.fill" || $0 == "waveform"
+            })
     }
 
     /// Matches Skydive's Stop button (`"Stop Skydive · ⇧⌘."`).
@@ -227,31 +225,32 @@ public enum SkydiveAccessibilityParser {
             joined == "閉じる"
     }
 
-    /// Matches Skydive's `"Control computer"` text input field.
-    public static func isControlComputerTextField(role: String?, labels: [String]) -> Bool {
+    /// Scores a candidate text field inside Skydive:
+    /// - `2`: Explicit match on `"Control computer"` / `"コンピュータ"` / `"Skydive"`
+    /// - `1`: Generic direct text input role (`AXTextField` / `AXTextArea` / `AXSearchField` / `AXComboBox`)
+    /// - `0`: Not a text input field
+    public static func scoreControlComputerTextField(role: String?, labels: [String]) -> Int {
         guard let role = role, VoiceTargetClassifier.isDirectTextFieldRole(role) else {
-            return false
+            return 0
         }
         let joined = labels
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
             .joined(separator: " | ")
-        if joined.isEmpty {
-            // Single text field inside Skydive Launcher
-            return true
-        }
-        return joined.contains("control computer") ||
+        if joined.contains("control computer") ||
             joined.contains("コンピュータ") ||
-            joined.contains("skydive") ||
-            joined.contains("ask") ||
-            joined.contains("message") ||
-            joined.contains("入力") ||
-            true
+            joined.contains("skydive") {
+            return 2
+        }
+        return 1
+    }
+
+    public static func isControlComputerTextField(role: String?, labels: [String]) -> Bool {
+        scoreControlComputerTextField(role: role, labels: labels) > 0
     }
 }
 
-/// Pixel-verified fallback coordinates within the `"Skydive Launcher"` window (`509 x 116` logical points,
-/// dark pill spanning normalized X `[0.263, 0.736]`, Y `[0.345, 0.651]`).
+/// Pixel-verified fallback coordinates within the `"Skydive Launcher"` window (`509 x 116` logical points).
 public enum SkydiveLauncherGeometry {
     /// Center of the right-hand microphone icon inside `"Skydive Launcher"`.
     public static func micButtonPoint(in windowBounds: CGRect) -> CGPoint {
@@ -394,7 +393,7 @@ public enum VoiceTargetClassifier {
             )
         }
 
-        // 2. Antigravity (check before generic text or window title words like "skydive-remote — Antigravity")
+        // 2. Antigravity
         if isAntigravityApp(
             appName: snapshot.appName,
             bundleIdentifier: snapshot.bundleIdentifier,
@@ -469,9 +468,6 @@ public enum VoiceTargetClassifier {
         )
     }
 
-    /// Returns true when PTT needs to summon or unmute Skydive (`⌃Space` / `⌘D`).
-    /// Note: Even when the passive `"Skydive Launcher"` pill is visible on screen (`.passivePill`),
-    /// or when `.activeComposer` is open with `skydiveMicState == .muted`, Skydive is NOT listening yet!
     public static func shouldAutoOpenSkydive(
         requestedTarget: VoiceTargetMode,
         snapshot: FrontmostAppSnapshot

@@ -10,7 +10,7 @@ import SkydiveAnnotationCore
 /// 1. Accurately distinguish `"Skydive Launcher"` passive pill vs expanded active composer vs our own `Skydive Remote`.
 /// 2. Read the exact microphone button state (`Unmute microphone · ⌘D` vs `Mute microphone · ⌘D`).
 /// 3. Reliably unmute Skydive on Push-to-Talk start (after `BlackHole 2ch` is active) and auto-mute on release
-///    without ever misfiring `⌘D` into Antigravity (`Split Pane Right`).
+///    without double-toggling `⌘D` or misfiring `⌘D` into Antigravity (`Split Pane Right`).
 /// 4. Support direct text dictation into Skydive's `"Control computer"` input field (`Enter` optional).
 /// 5. Stop active Skydive computer-use tasks cleanly via `AXPress("Stop Skydive")` / `⇧⌘.`.
 final class SkydiveController {
@@ -77,7 +77,6 @@ final class SkydiveController {
         if let explicit = axScan.explicitMicState {
             resolvedMicState = explicit
         } else if overlayState == .hidden || overlayState == .passivePill {
-            // In collapsed passive pill or hidden state, Skydive is idle and not actively listening.
             resolvedMicState = .muted
         } else {
             resolvedMicState = .unknown
@@ -99,13 +98,10 @@ final class SkydiveController {
 
     // MARK: - Live Voice PTT Control (BlackHole + Unmute/Mute)
 
-    /// Ensures OpenAI Skydive is open and its microphone is UNMUTED (`Mute microphone · ⌘D` active).
-    /// Call AFTER `DynamicInputDeviceSwitcher.activateForPttSync()` has switched default input to `BlackHole 2ch`.
     @discardableResult
     func ensureUnmutedForLiveVoice(notifyAnnotation: (() -> Void)? = nil) -> VoiceActivationResult {
         var state = inspectLiveState()
 
-        // Already unmuted and listening -> do not toggle!
         if state.micState == .unmuted {
             print("[SkydiveCtrl] Skydive は既にマイク ON (unmuted) 状態です")
             return VoiceActivationResult(
@@ -151,7 +147,7 @@ final class SkydiveController {
             }
         }
 
-        // 3. Tier 2: If passive pill was collapsed, expand with ⌃Space then press Unmute or send PID-isolated ⌘D
+        // 3. Tier 2: If passive pill was collapsed, expand with ⌃Space then press Unmute
         if state.overlayState == .passivePill {
             notifyAnnotation?()
             ShortcutInjector.perform(.toggleSkydive)
@@ -180,11 +176,10 @@ final class SkydiveController {
             }
         }
 
-        // 4. Tier 3: Safe Command + D targeted to Skydive (never fired into Antigravity!)
-        if sendSafeCommandD(to: state) {
-            usleep(90_000)
+        // 4. Tier 3: Single-fire verified Command + D targeted to Skydive (never double-toggled, never sent to Antigravity)
+        if sendSingleSafeCommandD(to: state, desiredState: .unmuted) {
             let after = inspectLiveState()
-            print("[SkydiveCtrl] Command + D 送出完了 (postMicState=\(after.micState.rawValue))")
+            print("[SkydiveCtrl] Command + D で Skydive マイク切替を実行完了 (postMicState=\(after.micState.rawValue))")
             return VoiceActivationResult(
                 isUnmutedOrTriggered: true,
                 toggledBySession: true,
@@ -213,8 +208,6 @@ final class SkydiveController {
         )
     }
 
-    /// Mutes Skydive's microphone after PTT release so the utterance is finalized and idle background listening
-    /// does not drain the user's shared ChatGPT Work / Codex usage allowance.
     func muteAfterLiveVoice(toggledBySession: Bool) {
         let state = inspectLiveState()
         guard state.overlayState.isVisible else { return }
@@ -226,14 +219,14 @@ final class SkydiveController {
         case .unmuted:
             if let micBtn = state.micButton,
                AXUIElementPerformAction(micBtn, kAXPressAction as CFString) == .success {
-                usleep(80_000)
+                usleep(85_000)
                 let after = inspectLiveState()
                 if after.micState != .unmuted {
                     print("[SkydiveCtrl] PTT終了: AXPress で Skydive マイクを自動ミュートしました")
                     return
                 }
             }
-            if sendSafeCommandD(to: state) {
+            if sendSingleSafeCommandD(to: state, desiredState: .muted) {
                 print("[SkydiveCtrl] PTT終了: Command + D で Skydive マイクを自動ミュートしました")
             }
 
@@ -244,11 +237,10 @@ final class SkydiveController {
                 print("[SkydiveCtrl] PTT終了: AXPress で Skydive マイクを復元トグルしました")
                 return
             }
-            _ = sendSafeCommandD(to: state)
+            _ = sendSingleSafeCommandD(to: state, desiredState: .muted)
         }
     }
 
-    /// Manual `⌘D` microphone toggle requested from Android quick action button.
     func toggleMicrophoneManually(notifyAnnotation: (() -> Void)? = nil) {
         var state = inspectLiveState()
         if state.overlayState == .hidden {
@@ -262,7 +254,12 @@ final class SkydiveController {
             print("[SkydiveCtrl] 手動マイク切替: AXPress を実行しました (prev=\(state.micState.rawValue))")
             return
         }
-        _ = sendSafeCommandD(to: state)
+        let targetDesired: SkydiveMicState? = switch state.micState {
+        case .muted: .unmuted
+        case .unmuted: .muted
+        case .unknown: nil
+        }
+        _ = sendSingleSafeCommandD(to: state, desiredState: targetDesired)
     }
 
     // MARK: - Text Dictation into Skydive ("Control computer")
@@ -286,20 +283,18 @@ final class SkydiveController {
             state = inspectLiveState()
         }
 
-        // If Skydive is currently listening in live voice mode, mute mic first so typing field behaves cleanly
+        // Mute live voice mic if unmuted so Typing mode handles input cleanly
         if state.micState == .unmuted {
             if let micBtn = state.micButton {
                 _ = AXUIElementPerformAction(micBtn, kAXPressAction as CFString)
                 usleep(75_000)
                 state = inspectLiveState()
             } else {
-                _ = sendSafeCommandD(to: state)
-                usleep(75_000)
+                _ = sendSingleSafeCommandD(to: state, desiredState: .muted)
                 state = inspectLiveState()
             }
         }
 
-        // Activate Skydive and focus the "Control computer" text input
         if let app = state.app {
             _ = app.activate(options: [.activateIgnoringOtherApps])
             usleep(60_000)
@@ -314,20 +309,14 @@ final class SkydiveController {
         }
 
         if !focused {
-            if state.overlayState == .passivePill {
-                if let bounds = state.launcherBounds {
-                    let tfPoint = SkydiveLauncherGeometry.textFieldPoint(in: bounds)
-                    clickScreenPointPreservingCursor(tfPoint)
-                    usleep(110_000)
-                } else {
-                    notifyAnnotation?()
-                    ShortcutInjector.perform(.toggleSkydive)
-                    usleep(150_000)
-                }
-            } else if let bounds = state.launcherBounds {
+            if let bounds = state.launcherBounds {
                 let tfPoint = SkydiveLauncherGeometry.textFieldPoint(in: bounds)
                 clickScreenPointPreservingCursor(tfPoint)
-                usleep(90_000)
+                usleep(105_000)
+            } else if state.overlayState == .passivePill {
+                notifyAnnotation?()
+                ShortcutInjector.perform(.toggleSkydive)
+                usleep(150_000)
             }
         }
 
@@ -345,10 +334,8 @@ final class SkydiveController {
             return
         }
 
-        // Always send official Shift + Command + . (preserves text draft when caret is blinking)
         ShortcutInjector.postStopSkydiveShortcutOnly(targetPid: state.pid > 0 ? state.pid : nil)
 
-        // Only append Esc x 2 if the user does NOT have an active blinking text caret in Skydive
         if !state.isTextFieldFocused {
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.06) {
                 ShortcutInjector.postKeyStroke(keyCode: 53, flags: [])
@@ -364,7 +351,6 @@ final class SkydiveController {
     private func findOpenAISkydiveApplication() -> NSRunningApplication? {
         let apps = NSWorkspace.shared.runningApplications.filter { $0.processIdentifier != selfPID }
 
-        // 1. Exact dedicated Skydive app (`com.openai.sky.dive`)
         if let dedicated = apps.first(where: { app in
             let bid = app.bundleIdentifier?.lowercased() ?? ""
             return bid == "com.openai.sky.dive" || bid.hasPrefix("com.openai.sky")
@@ -372,7 +358,6 @@ final class SkydiveController {
             return dedicated
         }
 
-        // 2. Process named "Skydive" that is NOT Skydive Remote
         if let byName = apps.first(where: { app in
             let name = app.localizedName ?? ""
             guard !VoiceTargetClassifier.isSkydiveRemoteSelf(appName: name, bundleIdentifier: app.bundleIdentifier) else {
@@ -383,7 +368,6 @@ final class SkydiveController {
             return byName
         }
 
-        // 3. Embedded ChatGPT desktop host (`com.openai.chat`)
         return apps.first(where: { app in
             let bid = app.bundleIdentifier?.lowercased() ?? ""
             return bid.contains("com.openai.chat")
@@ -441,7 +425,6 @@ final class SkydiveController {
                 continue
             }
 
-            // Prefer exact "Skydive Launcher" window over larger full-screen overlay canvases
             if titleLower == "skydive launcher" {
                 return (ownerPid, rect)
             }
@@ -462,6 +445,7 @@ final class SkydiveController {
         var stopButton: AXUIElement? = nil
         var closeButton: AXUIElement? = nil
         var textField: AXUIElement? = nil
+        var textFieldScore: Int = 0
         var isTextFieldFocused: Bool = false
     }
 
@@ -497,9 +481,10 @@ final class SkydiveController {
                 summary.hasAnyWindow = true
             }
 
-            let labels = collectAXLabels(el)
+            let isButtonRole = (role == (kAXButtonRole as String) || role == "AXCheckBox" || role == "AXRadioButton")
+            let labels = collectAXLabels(el, includeImmediateChildLabels: isButtonRole)
 
-            if role == (kAXButtonRole as String) || role == "AXCheckBox" || role == "AXRadioButton" {
+            if isButtonRole {
                 if let micState = SkydiveAccessibilityParser.classifyMicButton(labels: labels) {
                     summary.explicitMicState = micState
                     summary.micButton = el
@@ -511,13 +496,18 @@ final class SkydiveController {
                             SkydiveAccessibilityParser.isGenericMicTrigger(labels: labels) {
                     summary.genericMicButton = el
                 }
-            } else if SkydiveAccessibilityParser.isControlComputerTextField(role: role, labels: labels) {
-                if summary.textField == nil {
-                    summary.textField = el
-                }
-                if copyAXBool(el, attribute: kAXFocusedAttribute as String) == true {
-                    summary.textField = el
-                    summary.isTextFieldFocused = true
+            } else {
+                let tfScore = SkydiveAccessibilityParser.scoreControlComputerTextField(role: role, labels: labels)
+                if tfScore > 0 {
+                    let isFocused = (copyAXBool(el, attribute: kAXFocusedAttribute as String) == true)
+                    if isFocused {
+                        summary.textField = el
+                        summary.textFieldScore = max(tfScore, summary.textFieldScore)
+                        summary.isTextFieldFocused = true
+                    } else if tfScore > summary.textFieldScore && !summary.isTextFieldFocused {
+                        summary.textField = el
+                        summary.textFieldScore = tfScore
+                    }
                 }
             }
 
@@ -532,7 +522,7 @@ final class SkydiveController {
         return summary
     }
 
-    private func collectAXLabels(_ element: AXUIElement) -> [String] {
+    private func collectAXLabels(_ element: AXUIElement, includeImmediateChildLabels: Bool = false) -> [String] {
         let attrs = [
             kAXDescriptionAttribute as String,
             kAXTitleAttribute as String,
@@ -541,10 +531,25 @@ final class SkydiveController {
             kAXIdentifierAttribute as String
         ]
         var values: [String] = []
-        values.reserveCapacity(attrs.count)
+        values.reserveCapacity(includeImmediateChildLabels ? 10 : attrs.count)
         for attr in attrs {
             if let str = copyAXString(element, attribute: attr), !str.isEmpty {
                 values.append(str)
+            }
+        }
+        if includeImmediateChildLabels,
+           let kids = copyAXElementArray(element, attribute: kAXChildrenAttribute as String) {
+            for kid in kids.prefix(4) {
+                for attr in [
+                    kAXDescriptionAttribute as String,
+                    kAXTitleAttribute as String,
+                    kAXHelpAttribute as String,
+                    kAXValueAttribute as String
+                ] {
+                    if let str = copyAXString(kid, attribute: attr), !str.isEmpty {
+                        values.append(str)
+                    }
+                }
             }
         }
         return values
@@ -577,27 +582,51 @@ final class SkydiveController {
         return arr
     }
 
+    /// Sends AT MOST ONE effective `⌘D` toggle to Skydive, verifying AX state after `postToPid`
+    /// BEFORE attempting app activation + global HID `⌘D` so we NEVER double-toggle Unmute -> Mute!
     @discardableResult
-    private func sendSafeCommandD(to state: LiveState) -> Bool {
+    private func sendSingleSafeCommandD(to state: LiveState, desiredState: SkydiveMicState?) -> Bool {
+        guard state.pid > 0 else { return false }
+
+        // Step A: Direct PID-isolated Command + D (zero window focus change, zero Antigravity risk)
+        ShortcutInjector.postKeyStrokeToPid(state.pid, keyCode: 2, flags: .maskCommand)
+        usleep(85_000)
+
+        let afterPid = inspectLiveState()
+        if let desired = desiredState, afterPid.micState == desired {
+            return true
+        }
+        if state.micState != .unknown && afterPid.micState != .unknown && afterPid.micState != state.micState {
+            return true
+        }
+
+        // Step B: If PID-targeted event did not toggle the SwiftUI/AppKit shortcut responder,
+        // activate Skydive and post a single global HID Command + D ONLY after verifying frontmost app is Skydive.
         if let app = state.app {
             _ = app.activate(options: [.activateIgnoringOtherApps])
-            usleep(60_000)
-        }
-        if state.pid > 0 {
-            ShortcutInjector.postKeyStrokeToPid(state.pid, keyCode: 2, flags: .maskCommand)
-        }
-        // Only post global HID Command + D if frontmost application is NOT Antigravity
-        if !ShortcutInjector.isFrontmostAntigravity() {
-            let front = NSWorkspace.shared.frontmostApplication
-            if let front = front,
-               VoiceTargetClassifier.isOpenAISkydiveApp(
-                appName: front.localizedName ?? "",
-                bundleIdentifier: front.bundleIdentifier
-               ) {
-                ShortcutInjector.postKeyStroke(keyCode: 2, flags: .maskCommand)
+            for _ in 0..<4 {
+                usleep(30_000)
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == state.pid {
+                    break
+                }
             }
         }
-        return state.pid > 0
+
+        guard !ShortcutInjector.isFrontmostAntigravity() else {
+            return false
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           (front.processIdentifier == state.pid ||
+            VoiceTargetClassifier.isOpenAISkydiveApp(
+                appName: front.localizedName ?? "",
+                bundleIdentifier: front.bundleIdentifier
+            )) {
+            ShortcutInjector.postKeyStroke(keyCode: 2, flags: .maskCommand)
+            usleep(85_000)
+            return true
+        }
+
+        return state.micState == .unknown
     }
 
     private func clickScreenPointPreservingCursor(_ point: CGPoint) {

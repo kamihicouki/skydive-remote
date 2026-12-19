@@ -162,7 +162,8 @@ internal fun MacDisplayViewport(
 
     fun applyPinchAndPan(zoomFactor: Float, panDelta: Offset) {
         val isZooming = abs(zoomFactor - 1f) > 0.004f
-        if (!isZooming && manualScale < 1.02f) {
+        val canTakeOverFromAutoZoom = panDelta.getDistance() > 1.5f && latestScale > 1.05f
+        if (!isZooming && manualScale < 1.02f && !canTakeOverFromAutoZoom) {
             return
         }
         val seedScale = if (manualScale >= 1.02f) manualScale else latestScale.coerceAtLeast(1f)
@@ -266,7 +267,6 @@ internal fun MacDisplayViewport(
             }
             .pointerInput(isRemoteTouchEnabled, isConnected, drawnW, drawnH, containerSize) {
                 if (isRemoteTouchEnabled && isConnected) {
-                    // 1-finger drag = Remote Mac scroll; 2-finger pinch/drag = Local viewport zoom & pan
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         val anchorPoint = mapTouchToNormalizedMacPoint(firstDown.position)
@@ -391,7 +391,6 @@ internal fun MacDisplayViewport(
             }
         }
 
-        // Top-Right Zoom & Fullscreen Expand Controls Overlay
         ViewportZoomToolbar(
             effectiveScale = animatedScale,
             isManualZoomActive = camera.isManualOverrideActive,
@@ -434,7 +433,6 @@ private fun ViewportZoomToolbar(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Zoom step controls pill
         Surface(
             color = Color(0xCC0F172A),
             shape = RoundedCornerShape(50),
@@ -498,7 +496,6 @@ private fun ViewportZoomToolbar(
             }
         }
 
-        // Fullscreen / Expand display toggle chip
         val expandBg = if (isViewportExpanded) Color(0xDD1E3A8A) else Color(0xCC0F172A)
         val expandBorder = if (isViewportExpanded) AccentBlue else BorderDark.copy(alpha = 0.85f)
         Surface(

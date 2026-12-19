@@ -158,10 +158,7 @@ public enum OverlayWindowClassifier {
               !titleLower.isEmpty else {
             return false
         }
-        if excludedSkydiveChromeTitles.contains(titleLower) {
-            return true
-        }
-        return false
+        return excludedSkydiveChromeTitles.contains(titleLower)
     }
 
     public static func isSoftwareCursorWindow(
@@ -223,7 +220,7 @@ public enum OverlayWindowClassifier {
             if isSoftwareCursorWindow(
                 windowID: win.windowID,
                 title: win.title,
-                cursorLockedWindowIDs: cursorLockedIDs
+                cursorLockedWindowIDs: cursorLockedWindowIDs
             ) {
                 continue
             }
@@ -246,15 +243,11 @@ public enum OverlayWindowClassifier {
             }
         }
 
-        // Prefer OpenAI / ChatGPT / Skydive overlay windows whenever at least one is present so
-        // unrelated floating utilities never cause false camera jumps.
         let chosen = !skydiveMatches.isEmpty ? skydiveMatches : fallbackMatches
         return chosen.sorted { $0.windowID < $1.windowID }
     }
 
     /// Converts tightly-bounded overlay windows into normalized `[0, 1]` display rectangles.
-    /// Full-screen canvas windows (`>= 78%` width and height, or `>= 42%` display area) are intentionally
-    /// excluded here because their window frame covers the whole screen and requires pixel-alpha analysis.
     public static func tightNormalizedBounds(
         from windows: [OverlayWindowCandidate],
         displayBounds: CGRect

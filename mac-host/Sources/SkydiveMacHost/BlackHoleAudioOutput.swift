@@ -19,6 +19,7 @@ final class BlackHoleAudioOutput {
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
     private var bufferedCount: Int = 0
+    private var isDrainPaused: Bool = false
     private let capacity: Int
 
     private(set) var targetDeviceRate: Float64 = 48000.0
@@ -27,9 +28,9 @@ final class BlackHoleAudioOutput {
     private var lastInputSample: Float = 0.0
     private var resamplePhase: Float64 = 0.0
 
-    /// Maximum buffered audio allowed before trimming old samples to prevent latency drift (180 ms).
+    /// Maximum buffered audio allowed before trimming old samples (420 ms during unmute handshake, 220 ms steady-state).
     private var maxAllowedBufferedSamples: Int {
-        Int(targetDeviceRate * 0.18)
+        Int(targetDeviceRate * (isDrainPaused ? 0.42 : 0.22))
     }
 
     init(bufferSeconds: Double = 1.0) {
@@ -40,6 +41,14 @@ final class BlackHoleAudioOutput {
 
     deinit {
         stop()
+    }
+
+    /// Holds playback drain briefly (e.g. 50-180 ms) while Skydive is summoning/unmuting its microphone
+    /// so the user's opening syllable is buffered rather than lost before Skydive opens BlackHole input.
+    func setDrainPaused(_ paused: Bool) {
+        lock.lock()
+        isDrainPaused = paused
+        lock.unlock()
     }
 
     // MARK: - Device Enumeration
@@ -228,7 +237,6 @@ final class BlackHoleAudioOutput {
             ])
         }
 
-        // Interleaved stereo 32-bit Float matching BlackHole's nominal sample rate
         var streamFormat = AudioStreamBasicDescription(
             mSampleRate: target.nominalSampleRate,
             mFormatID: kAudioFormatLinearPCM,
@@ -319,7 +327,6 @@ final class BlackHoleAudioOutput {
             }
         }
 
-        // Linear interpolation resample from 24 kHz -> targetDeviceRate (e.g. 48 kHz)
         let step = inputSampleRate / targetDeviceRate
         var resampled: [Float] = []
         resampled.reserveCapacity(Int(Double(sampleCount) / step) + 4)
@@ -342,7 +349,6 @@ final class BlackHoleAudioOutput {
 
         for sample in resampled {
             if bufferedCount == capacity {
-                // Drop oldest sample if full
                 readIndex = (readIndex + 1) % capacity
                 bufferedCount -= 1
             }
@@ -351,7 +357,6 @@ final class BlackHoleAudioOutput {
             bufferedCount += 1
         }
 
-        // Guard against jitter buildup (>180 ms)
         let limit = maxAllowedBufferedSamples
         if bufferedCount > limit {
             let dropCount = bufferedCount - limit
@@ -362,6 +367,7 @@ final class BlackHoleAudioOutput {
 
     func flushSilence() {
         lock.lock()
+        isDrainPaused = false
         readIndex = 0
         writeIndex = 0
         bufferedCount = 0
@@ -390,6 +396,15 @@ final class BlackHoleAudioOutput {
 
         let frames = Int(inNumberFrames)
         instance.lock.lock()
+        if instance.isDrainPaused {
+            for frame in 0..<frames {
+                outPtr[frame * 2] = 0.0
+                outPtr[frame * 2 + 1] = 0.0
+            }
+            instance.lock.unlock()
+            return noErr
+        }
+
         for frame in 0..<frames {
             let sample: Float
             if instance.bufferedCount > 0 {

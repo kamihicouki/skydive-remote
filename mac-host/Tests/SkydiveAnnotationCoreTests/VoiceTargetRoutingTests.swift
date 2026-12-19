@@ -119,7 +119,6 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .antigravity, snapshot: hiddenSnapshot))
         XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .gemini, snapshot: hiddenSnapshot))
 
-        // Passive pill visible on screen (`Skydive Launcher` idle) still requires activation/unmute!
         let passivePillSnapshot = FrontmostAppSnapshot(
             appName: "Finder",
             bundleIdentifier: "com.apple.finder",
@@ -131,7 +130,6 @@ final class VoiceTargetRoutingTests: XCTestCase {
         )
         XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: passivePillSnapshot))
 
-        // Expanded composer with mic muted (`Unmute microphone · ⌘D`) still needs unmute!
         let mutedComposerSnapshot = FrontmostAppSnapshot(
             appName: "Skydive",
             bundleIdentifier: "com.openai.sky.dive",
@@ -143,7 +141,6 @@ final class VoiceTargetRoutingTests: XCTestCase {
         )
         XCTAssertTrue(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: mutedComposerSnapshot))
 
-        // Expanded composer already unmuted (`Mute microphone · ⌘D`) must NOT be toggled off!
         let unmutedComposerSnapshot = FrontmostAppSnapshot(
             appName: "Skydive",
             bundleIdentifier: "com.openai.sky.dive",
@@ -156,13 +153,13 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertFalse(VoiceTargetClassifier.shouldAutoOpenSkydive(requestedTarget: .skydive, snapshot: unmutedComposerSnapshot))
     }
 
-    func testSkydiveAccessibilityParserDistinguishesUnmuteFromMuteWithoutSubstringBug() {
+    func testSkydiveAccessibilityParserDistinguishesUnmuteFromMuteAndScoresTextField() {
         XCTAssertEqual(
             SkydiveAccessibilityParser.classifyMicButton(labels: ["Unmute microphone · ⌘D"]),
             .muted
         )
         XCTAssertEqual(
-            SkydiveAccessibilityParser.classifyMicButton(labels: ["Unmute microphone"]),
+            SkydiveAccessibilityParser.classifyMicButton(labels: ["mic.slash"]),
             .muted
         )
         XCTAssertEqual(
@@ -180,7 +177,21 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertNil(SkydiveAccessibilityParser.classifyMicButton(labels: ["Stop Skydive · ⇧⌘."]))
         XCTAssertTrue(SkydiveAccessibilityParser.isStopSkydiveButton(labels: ["Stop Skydive · ⇧⌘."]))
         XCTAssertTrue(SkydiveAccessibilityParser.isGenericMicTrigger(labels: ["Microphone"]))
+        XCTAssertTrue(SkydiveAccessibilityParser.isGenericMicTrigger(labels: ["mic.fill"]))
         XCTAssertFalse(SkydiveAccessibilityParser.isGenericMicTrigger(labels: ["Stop Skydive · ⇧⌘."]))
+
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.scoreControlComputerTextField(role: "AXTextField", labels: ["Control computer"]),
+            2
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.scoreControlComputerTextField(role: "AXTextField", labels: []),
+            1
+        )
+        XCTAssertEqual(
+            SkydiveAccessibilityParser.scoreControlComputerTextField(role: "AXButton", labels: ["Control computer"]),
+            0
+        )
     }
 
     func testSkydiveLauncherGeometryMatchesMeasuredWindowBounds() {

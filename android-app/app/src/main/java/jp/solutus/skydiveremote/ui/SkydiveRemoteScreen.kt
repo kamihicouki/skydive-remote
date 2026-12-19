@@ -2,7 +2,6 @@ package jp.solutus.skydiveremote.ui
 
 import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -237,7 +236,6 @@ fun SkydiveRemoteScreen(
                     onRemoteScroll = viewModel::sendRemoteScroll
                 )
 
-                // Floating Mini-Mic + Target HUD while in Fullscreen Expanded Display mode
                 if (isViewportExpanded && !showConnectionSheet) {
                     ExpandedFloatingMicHud(
                         isConnected = isConnected,
@@ -266,7 +264,7 @@ fun SkydiveRemoteScreen(
                     )
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = actionToast != null && !showConnectionSheet,
                     modifier = Modifier
                         .align(if (isViewportExpanded) Alignment.TopStart else Alignment.BottomCenter)
@@ -285,7 +283,7 @@ fun SkydiveRemoteScreen(
                     }
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showConnectionSheet,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -694,7 +692,7 @@ private fun RemoteControlsPanel(
                 val frontLabel = if (!isConnected) {
                     "音声入力先を選択"
                 } else {
-                    "前面: ${macActiveTarget.displayAppName}"
+                    macActiveTarget.displayAppName
                 }
                 Text(
                     text = frontLabel,
@@ -706,13 +704,12 @@ private fun RemoteControlsPanel(
                 )
             }
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Hold vs Toggle mic mode chip
                 val isToggle = micTriggerMode == MicTriggerMode.TOGGLE
                 CompactSettingChip(
                     label = micTriggerMode.shortLabel,
@@ -724,11 +721,10 @@ private fun RemoteControlsPanel(
                     onClick = onToggleMicTriggerMode
                 )
 
-                // Skydive Live Voice vs Text Dictation chip (shown when Skydive is effective target)
                 if (isTargetingSkydive) {
                     val isTextMode = skydiveInputMode == SkydiveInputMode.TEXT_DICTATION
                     CompactSettingChip(
-                        label = if (isTextMode) "テキスト" else "音声直結",
+                        label = if (isTextMode) "文字" else "音声",
                         icon = if (isTextMode) Icons.Default.TextFields else Icons.Default.GraphicEq,
                         active = !isTextMode,
                         activeBg = Color(0xFF0C4A6E),
@@ -738,10 +734,9 @@ private fun RemoteControlsPanel(
                     )
                 }
 
-                // Enter auto-submit chip (shown whenever using text dictation)
                 if (effectiveRoute is EffectiveVoiceRoute.TextDictation) {
                     CompactSettingChip(
-                        label = if (voiceAutoSubmit) "Enter ON" else "Enter OFF",
+                        label = if (voiceAutoSubmit) "⏎ ON" else "⏎ OFF",
                         icon = Icons.Default.KeyboardReturn,
                         active = voiceAutoSubmit,
                         activeBg = Color(0xFF064E3B),
@@ -813,7 +808,7 @@ private fun CompactSettingChip(
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -975,8 +970,6 @@ private fun PushToTalkPad(
 
     DisposableEffect(Unit) {
         onDispose {
-            // Only auto-release on composition disposal in HOLD mode so TOGGLE recording
-            // continues seamlessly when switching to Fullscreen Expanded Display mode.
             if (currentTriggerMode == MicTriggerMode.HOLD && currentIsHeld) {
                 currentPressEnd()
             }
@@ -1173,10 +1166,6 @@ private fun PushToTalkPad(
     }
 }
 
-/**
- * Compact floating microphone & target HUD rendered in the bottom-right corner when the user
- * expands the Mac display viewport to full screen, allowing uninterrupted voice input while inspecting code.
- */
 @Composable
 private fun ExpandedFloatingMicHud(
     isConnected: Boolean,
