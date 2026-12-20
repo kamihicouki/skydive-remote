@@ -12,8 +12,8 @@ android {
         applicationId = "jp.solutus.skydiveremote"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.9.0"
+        versionCode = 10
+        versionName = "0.9.1"
     }
 
     signingConfigs {
