@@ -538,7 +538,7 @@ fun SkydiveRemoteScreen(
                         status = status,
                         isAutoReconnecting = reconnectAttempt > 0,
                         savedProfiles = savedProfiles,
-                        discoveredHosts = discoveredHosts.map { it.name to it.endpoint },
+                        discoveredHosts = discoveredHosts.map { it.serviceName to it.endpoint },
                         onEndpointChange = viewModel::updateEndpoint,
                         onTokenChange = viewModel::updateToken,
                         onSaveProfile = viewModel::saveCurrentProfile,
