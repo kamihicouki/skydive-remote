@@ -43,7 +43,8 @@ final class OverlayAnnotationDetector: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     func start(display: SCDisplay) {
-        detectorQueue.async {
+        detectorQueue.async { [weak self] in
+            guard let self = self else { return }
             self.activeDisplay = display
             self.isStopped = false
             self.capturedWindowIDs = []

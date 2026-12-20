@@ -3,6 +3,11 @@ package jp.solutus.skydiveremote.ui
 import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -633,8 +638,8 @@ private fun RemoteControlsPanel(
                 modifier = Modifier.weight(0.82f)
             )
             QuickActionButton(
-                label = if (macActiveTarget.isSkydiveMicUnmuted) "⌘D ON" else "⌘D マイク",
-                icon = if (macActiveTarget.isSkydiveMicUnmuted) Icons.Default.Mic else Icons.Default.MicOff,
+                label = if (macActiveTarget.isSkydiveMicUnmuted) "Sky ⌘D ON" else "Sky ⌘D",
+                icon = if (macActiveTarget.isSkydiveMicUnmuted) Icons.Default.GraphicEq else Icons.Default.MicOff,
                 active = macActiveTarget.isSkydiveMicUnmuted,
                 enabled = isConnected,
                 onClick = onToggleSkydiveMic,
@@ -1129,19 +1134,54 @@ private fun PushToTalkPad(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
             }
+            val pulseTransition = rememberInfiniteTransition(label = "mic_pulse")
+            val pulseAlpha by pulseTransition.animateFloat(
+                initialValue = 0.22f,
+                targetValue = 0.65f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 650),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "mic_pulse_alpha"
+            )
+            val activeCircleColor = when {
+                !isPttHeld -> Color.White.copy(alpha = 0.15f)
+                isToggle -> Color(0xFFDC2626)
+                else -> Color(0xFFEF4444)
+            }
+            val activeIcon = when {
+                !isPttHeld -> Icons.Default.Mic
+                isToggle -> Icons.Default.Stop
+                else -> Icons.Default.GraphicEq
+            }
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(56.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = if (isPttHeld) 0.25f else 0.14f))
+                    .background(
+                        if (isPttHeld) Color.White.copy(alpha = pulseAlpha * 0.45f) else Color.Transparent
+                    )
             ) {
-                Icon(
-                    imageVector = if (isPttHeld && isToggle) Icons.Default.Stop else Icons.Default.Mic,
-                    contentDescription = "Microphone",
-                    tint = Color.White,
-                    modifier = Modifier.size(27.dp)
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(activeCircleColor)
+                        .border(
+                            width = if (isPttHeld) 2.dp else 0.dp,
+                            color = if (isPttHeld) Color.White.copy(alpha = 0.92f) else Color.Transparent,
+                            shape = CircleShape
+                        )
+                ) {
+                    Icon(
+                        imageVector = activeIcon,
+                        contentDescription = if (isPttHeld) "音声入力中" else "Microphone",
+                        tint = Color.White,
+                        modifier = Modifier.size(27.dp)
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -1278,7 +1318,7 @@ private fun ExpandedFloatingMicHud(
 
         val fabBg = when {
             !isConnected || !hasMicPermission -> Color(0xCC374151)
-            isPttHeld -> ActiveGreen
+            isPttHeld -> Color(0xFFDC2626)
             else -> accent
         }
         Box(
@@ -1288,7 +1328,7 @@ private fun ExpandedFloatingMicHud(
                 .clip(CircleShape)
                 .background(fabBg)
                 .border(
-                    width = if (isPttHeld) 2.5.dp else 1.5.dp,
+                    width = if (isPttHeld) 2.8.dp else 1.5.dp,
                     color = if (isPttHeld) Color.White else Color.White.copy(alpha = 0.5f),
                     shape = CircleShape
                 )
@@ -1331,8 +1371,12 @@ private fun ExpandedFloatingMicHud(
                 }
         ) {
             Icon(
-                imageVector = if (isPttHeld && isToggle) Icons.Default.Stop else Icons.Default.Mic,
-                contentDescription = "音声入力",
+                imageVector = when {
+                    !isPttHeld -> Icons.Default.Mic
+                    isToggle -> Icons.Default.Stop
+                    else -> Icons.Default.GraphicEq
+                },
+                contentDescription = if (isPttHeld) "音声入力中" else "音声入力",
                 tint = Color.White,
                 modifier = Modifier.size(26.dp)
             )

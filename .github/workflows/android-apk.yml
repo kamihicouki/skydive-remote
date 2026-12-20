@@ -93,4 +93,4 @@ jobs:
       - name: Publish APK & Mac DMG Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/skydive-remote.apk dist/SkydiveRemote-*.dmg dist/SkydiveRemote-MacApp.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive Remote v0.9.0 (${GITHUB_SHA:0:7})" --notes "Automated v0.9.0 release containing persistently-signed Android APK and macOS Skydive Remote.app / DMG (with APK pre-bundled for offline QR setup)." --prerelease
+        run: gh release create "build-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" dist/skydive-remote.apk dist/SkydiveRemote-*.dmg dist/SkydiveRemote-MacApp.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive Remote v0.9.1 (${GITHUB_SHA:0:7})" --notes "Automated v0.9.1 release containing persistently-signed Android APK and macOS Skydive Remote.app / DMG (with APK pre-bundled for offline QR setup)." --prerelease

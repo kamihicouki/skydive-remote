@@ -236,6 +236,33 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertEqual(selected.map(\.windowID), [6999])
     }
 
+    func testSkydiveHelperAgentIsExcludedFromOpenAISkydiveDetection() {
+        XCTAssertTrue(
+            VoiceTargetClassifier.isSkydiveHelperProcess(
+                appName: "Skydive Helper",
+                bundleIdentifier: "com.openai.sky.dive.agent"
+            )
+        )
+        XCTAssertFalse(
+            VoiceTargetClassifier.isOpenAISkydiveApp(
+                appName: "Skydive Helper",
+                bundleIdentifier: "com.openai.sky.dive.agent"
+            )
+        )
+        XCTAssertFalse(
+            VoiceTargetClassifier.isOpenAISkydiveApp(
+                appName: "AutoFill (Skydive)",
+                bundleIdentifier: "com.apple.SafariPlatformSupport.Helper"
+            )
+        )
+        XCTAssertTrue(
+            VoiceTargetClassifier.isOpenAISkydiveApp(
+                appName: "Skydive",
+                bundleIdentifier: "com.openai.sky.dive"
+            )
+        )
+    }
+
     func testTextInputRoleDetection() {
         XCTAssertTrue(VoiceTargetClassifier.isTextInputRole("AXTextField"))
         XCTAssertTrue(VoiceTargetClassifier.isTextInputRole("AXTextArea"))

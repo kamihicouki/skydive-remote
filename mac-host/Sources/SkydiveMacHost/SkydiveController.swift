@@ -139,7 +139,39 @@ final class SkydiveController {
             }
         }
 
-        // 3. Tier 2: If passive pill was collapsed, expand with ⌃Space then press Unmute
+        // 3. Tier 2: Bring main Skydive app (`com.openai.sky.dive`) to focus, then try AXPress / ⌃Space
+        if let app = state.app, !app.isActive {
+            _ = AppActivationHelper.activate(app)
+            for _ in 0..<8 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == state.pid {
+                    break
+                }
+                usleep(25_000)
+            }
+            state = inspectLiveState()
+            if state.micState == .unmuted {
+                print("[SkydiveCtrl] Skydive 前面化後にマイク ON を確認")
+                return VoiceActivationResult(
+                    isUnmutedOrTriggered: true,
+                    toggledBySession: false,
+                    postMicState: .unmuted
+                )
+            }
+            if let activeMicBtn = state.micButton,
+               AXUIElementPerformAction(activeMicBtn, kAXPressAction as CFString) == .success {
+                usleep(95_000)
+                let after = inspectLiveState()
+                if after.micState == .unmuted {
+                    print("[SkydiveCtrl] Skydive 前面化後の AXPress でマイクを ON に切替完了")
+                    return VoiceActivationResult(
+                        isUnmutedOrTriggered: true,
+                        toggledBySession: true,
+                        postMicState: .unmuted
+                    )
+                }
+            }
+        }
+
         if state.overlayState == .passivePill {
             notifyAnnotation?()
             ShortcutInjector.perform(.toggleSkydive)
@@ -171,12 +203,16 @@ final class SkydiveController {
         // 4. Tier 3: Single-fire verified Command + D targeted to Skydive
         if sendSingleSafeCommandD(to: state, desiredState: .unmuted) {
             let after = inspectLiveState()
-            print("[SkydiveCtrl] Command + D で Skydive マイク切替を実行完了 (postMicState=\(after.micState.rawValue))")
-            return VoiceActivationResult(
-                isUnmutedOrTriggered: true,
-                toggledBySession: true,
-                postMicState: after.micState
-            )
+            if after.micState == .unmuted || state.launcherBounds == nil {
+                print("[SkydiveCtrl] Command + D で Skydive マイク切替を実行完了 (postMicState=\(after.micState.rawValue))")
+                return VoiceActivationResult(
+                    isUnmutedOrTriggered: true,
+                    toggledBySession: true,
+                    postMicState: after.micState
+                )
+            }
+            // If AX explicitly still says muted even after Cmd+D, fall through to pixel click
+            state = after
         }
 
         // 5. Tier 4: Pixel-verified click on passive pill's right-hand mic icon when AX tree is unavailable
@@ -340,29 +376,45 @@ final class SkydiveController {
     // MARK: - Private Helpers
 
     private func findOpenAISkydiveApplication() -> NSRunningApplication? {
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.processIdentifier != selfPID }
-
-        if let dedicated = apps.first(where: { app in
-            let bid = app.bundleIdentifier?.lowercased() ?? ""
-            return bid == "com.openai.sky.dive" || bid.hasPrefix("com.openai.sky")
-        }) {
-            return dedicated
-        }
-
-        if let byName = apps.first(where: { app in
+        let apps = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.processIdentifier != selfPID else { return false }
             let name = app.localizedName ?? ""
-            guard !VoiceTargetClassifier.isSkydiveRemoteSelf(appName: name, bundleIdentifier: app.bundleIdentifier) else {
+            if VoiceTargetClassifier.isSkydiveRemoteSelf(appName: name, bundleIdentifier: app.bundleIdentifier) {
                 return false
             }
-            return name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "skydive"
+            if VoiceTargetClassifier.isSkydiveHelperProcess(appName: name, bundleIdentifier: app.bundleIdentifier) {
+                return false
+            }
+            return true
+        }
+
+        // Pass 1: Strict exact bundle identifier match for main interactive Skydive app
+        let exactMatches = apps.filter { ($0.bundleIdentifier?.lowercased() ?? "") == "com.openai.sky.dive" }
+        if let regularExact = exactMatches.first(where: { $0.activationPolicy == .regular }) {
+            return regularExact
+        }
+        if let anyExact = exactMatches.first {
+            return anyExact
+        }
+
+        // Pass 2: Prefix match excluding .agent / helper processes (already filtered above)
+        let prefixMatches = apps.filter { ($0.bundleIdentifier?.lowercased() ?? "").hasPrefix("com.openai.sky") }
+        if let regularPrefix = prefixMatches.first(where: { $0.activationPolicy == .regular }) {
+            return regularPrefix
+        }
+        if let anyPrefix = prefixMatches.first {
+            return anyPrefix
+        }
+
+        // Pass 3: Exact display name "Skydive"
+        if let byName = apps.first(where: {
+            ($0.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "skydive"
         }) {
             return byName
         }
 
-        return apps.first(where: { app in
-            let bid = app.bundleIdentifier?.lowercased() ?? ""
-            return bid.contains("com.openai.chat")
-        })
+        // Pass 4: ChatGPT desktop fallback
+        return apps.first(where: { ($0.bundleIdentifier?.lowercased() ?? "").contains("com.openai.chat") })
     }
 
     private func findSkydiveLauncherWindow(expectedPid: pid_t?) -> (pid: pid_t, bounds: CGRect?) {
@@ -390,11 +442,11 @@ final class SkydiveController {
                 continue
             }
 
+            let ownerLower = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let isTargetOwner: Bool
             if let expected = expectedPid, expected > 0 {
-                isTargetOwner = (ownerPid == expected)
+                isTargetOwner = (ownerPid == expected) || (ownerLower == "skydive")
             } else {
-                let ownerLower = ownerName.lowercased()
                 isTargetOwner = (ownerLower == "skydive" || ownerLower == "chatgpt")
             }
             guard isTargetOwner else { continue }
@@ -619,6 +671,16 @@ final class SkydiveController {
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
         let savedCursor = CGEvent(source: nil)?.location
 
+        if let move = CGEvent(
+            mouseEventSource: source,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) {
+            move.post(tap: .cghidEventTap)
+            usleep(20_000)
+        }
+
         if let down = CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseDown,
@@ -633,7 +695,7 @@ final class SkydiveController {
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             down.post(tap: .cghidEventTap)
-            usleep(14_000)
+            usleep(18_000)
             up.post(tap: .cghidEventTap)
         }
 

@@ -334,21 +334,49 @@ public enum VoiceTargetClassifier {
         return false
     }
 
-    /// Returns `true` ONLY for genuine OpenAI Skydive (`com.openai.sky.dive` / `Skydive.app`)
-    /// or OpenAI ChatGPT desktop processes hosting Skydive (`com.openai.chat`), never `Skydive Remote`.
+    /// Returns `true` when the given process is a background helper/agent/XPC process
+    /// (such as `Skydive Helper` / `com.openai.sky.dive.agent`) rather than the interactive UI app.
+    public static func isSkydiveHelperProcess(
+        appName: String,
+        bundleIdentifier: String?
+    ) -> Bool {
+        let appLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bundleLower = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        if bundleLower.hasSuffix(".agent") ||
+            bundleLower.contains(".helper") ||
+            bundleLower.contains(".xpc.") ||
+            bundleLower.contains("viewservice") {
+            return true
+        }
+        if appLower.contains("helper") ||
+            appLower.contains("agent") ||
+            appLower.contains("viewservice") ||
+            appLower.contains("autofill") {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` ONLY for genuine interactive OpenAI Skydive (`com.openai.sky.dive` / `Skydive.app`)
+    /// or OpenAI ChatGPT desktop processes hosting Skydive (`com.openai.chat`), never `Skydive Remote`
+    /// or background `Skydive Helper` (`com.openai.sky.dive.agent`).
     public static func isOpenAISkydiveApp(
         appName: String,
         bundleIdentifier: String?
     ) -> Bool {
-        if isSkydiveRemoteSelf(appName: appName, bundleIdentifier: bundleIdentifier) {
+        if isSkydiveRemoteSelf(appName: appName, bundleIdentifier: bundleIdentifier) ||
+            isSkydiveHelperProcess(appName: appName, bundleIdentifier: bundleIdentifier) {
             return false
         }
         let appLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let bundleLower = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
         if bundleLower == "com.openai.sky.dive" ||
-            bundleLower.hasPrefix("com.openai.sky") ||
             bundleLower.contains("com.openai.chat") {
+            return true
+        }
+        if bundleLower.hasPrefix("com.openai.sky") {
             return true
         }
         if appLower == "skydive" || appLower == "chatgpt" {
