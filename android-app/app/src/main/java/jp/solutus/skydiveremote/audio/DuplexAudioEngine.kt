@@ -30,16 +30,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 /**
- * Full-duplex 24 kHz 16-bit mono audio engine:
- * - Plays incoming Mac system audio (Skydive voice responses) with low-latency AudioTrack
- *   using USAGE_MEDIA + CONTENT_TYPE_SPEECH so Bluetooth earphones stay on high-quality A2DP
- *   (and never drop into HFP/SCO call mode).
- * - Always pins microphone capture to the phone's built-in microphone (`TYPE_BUILTIN_MIC`)
- *   via `AudioRecord.setPreferredDevice(...)` + `MODE_NORMAL` + cleared communication device,
- *   even while Bluetooth earphones/headsets are connected, and dynamically re-pins via
- *   `AudioDeviceCallback` on device changes.
- * - In Android Auto / AARE car mode, uses USAGE_MEDIA playback so AARE's Shizuku audio capture
- *   forwards Mac voice output cleanly to car speakers without triggering Bluetooth HFP call mode.
+ * Full-duplex 24 kHz 16-bit mono audio engine with user-selectable [MicInputMode]:
+ * - Default [MicInputMode.BUILTIN]: pins capture to the phone's built-in microphone
+ *   (`TYPE_BUILTIN_MIC`, preferring `"bottom"`) in `MODE_NORMAL` + `USAGE_MEDIA` so Bluetooth
+ *   earphones keep high-quality A2DP stereo playback instead of downgrading to HFP/SCO.
+ * - [MicInputMode.BLUETOOTH]: explicitly activates Bluetooth SCO/BLE headset microphone.
+ * - [MicInputMode.AUTO]: leaves device routing to Android OS defaults.
+ * - [MicInputMode.MUTE]: blocks local microphone transmission.
  */
 class DuplexAudioEngine(context: Context) {
     companion object {
@@ -60,17 +57,25 @@ class DuplexAudioEngine(context: Context) {
     private var captureJob: Job? = null
     private var deviceCallbackRegistered = false
 
+    private val _isBluetoothAudioConnected = MutableStateFlow(false)
+    val isBluetoothAudioConnected: StateFlow<Boolean> = _isBluetoothAudioConnected.asStateFlow()
+
+    @Volatile
+    private var micInputMode: MicInputMode = MicInputMode.BUILTIN
+
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            refreshBluetoothConnectionState()
             if (!isRunning.get() || isCarOutputMode.get()) return
-            configureBuiltInMicAudioRouting()
-            repinBuiltInMicOnActiveRecord()
+            configureAudioRoutingForCurrentMode()
+            repinPreferredMicOnActiveRecord()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refreshBluetoothConnectionState()
             if (!isRunning.get() || isCarOutputMode.get()) return
-            configureBuiltInMicAudioRouting()
-            repinBuiltInMicOnActiveRecord()
+            configureAudioRoutingForCurrentMode()
+            repinPreferredMicOnActiveRecord()
         }
     }
 
@@ -90,25 +95,47 @@ class DuplexAudioEngine(context: Context) {
     var onPttAudioFrame: ((ByteArray) -> Unit)? = null
     var onPttReleasedPacket: (() -> Unit)? = null
 
+    init {
+        refreshBluetoothConnectionState()
+    }
+
+    fun setMicInputMode(mode: MicInputMode) {
+        val prev = micInputMode
+        micInputMode = mode
+        if (mode == MicInputMode.MUTE) {
+            setPttPressed(false)
+        }
+        if (!isRunning.get() || isCarOutputMode.get()) return
+        if (prev != mode) {
+            configureAudioRoutingForCurrentMode()
+            restartPlaybackTrack()
+            if (micPermissionGranted && mode != MicInputMode.MUTE) {
+                synchronized(micLock) {
+                    stopMicCaptureLocked()
+                    startMicCaptureLocked()
+                }
+            } else if (mode == MicInputMode.MUTE) {
+                stopMicCapture()
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun start(hasMicPermission: Boolean, startLocalMic: Boolean = !isCarOutputMode.get()) {
         micPermissionGranted = hasMicPermission
+        refreshBluetoothConnectionState()
         if (!isRunning.getAndSet(true)) {
             if (!isCarOutputMode.get()) {
-                configureBuiltInMicAudioRouting()
+                configureAudioRoutingForCurrentMode()
                 registerAudioDeviceCallback()
             }
             startPlaybackTrack()
         }
-        if (hasMicPermission && startLocalMic) {
+        if (hasMicPermission && startLocalMic && micInputMode != MicInputMode.MUTE) {
             ensureMicCaptureRunning()
         }
     }
 
-    /**
-     * Switches audio playback attributes between phone mode (VOICE_COMMUNICATION) and
-     * car projection mode (USAGE_MEDIA for AARE Shizuku car speaker capture).
-     */
     fun setCarOutputMode(enabled: Boolean) {
         val prev = isCarOutputMode.getAndSet(enabled)
         if (prev == enabled) return
@@ -119,19 +146,15 @@ class DuplexAudioEngine(context: Context) {
             stopMicCapture()
             restoreNormalAudioRouting()
         } else {
-            configureBuiltInMicAudioRouting()
+            configureAudioRoutingForCurrentMode()
             registerAudioDeviceCallback()
-            if (micPermissionGranted) {
+            if (micPermissionGranted && micInputMode != MicInputMode.MUTE) {
                 ensureMicCaptureRunning()
             }
         }
         restartPlaybackTrack()
     }
 
-    /**
-     * Called by CarAudioUploader while transmitting from the vehicle's CarAudioRecord
-     * so incoming Mac audio ducks cleanly and UI level meter reflects car mic input.
-     */
     fun setExternalMicActive(active: Boolean) {
         isExternalMicActive.set(active)
         if (!active && !isPttActive.get()) {
@@ -146,20 +169,13 @@ class DuplexAudioEngine(context: Context) {
         }
     }
 
-    /**
-     * Temporarily releases AudioRecord while Android's built-in SpeechRecognizer
-     * captures voice dictation for text-input targets (Antigravity / Gemini), then
-     * resumes low-latency capture once dictation completes.
-     */
     fun suspendMicForSpeechRecognizer(suspended: Boolean, resumeLocalMic: Boolean = true) {
         if (suspended) {
             isPttActive.set(false)
             isExternalMicActive.set(true)
             stopMicCapture()
-            // Keep BT SCO cleared / MODE_NORMAL so Android SpeechRecognizer also captures
-            // from the Pixel's built-in microphone rather than a Bluetooth headset mic.
             if (!isCarOutputMode.get()) {
-                configureBuiltInMicAudioRouting()
+                configureAudioRoutingForCurrentMode()
             }
             updateTrackVolume()
         } else {
@@ -168,16 +184,17 @@ class DuplexAudioEngine(context: Context) {
                 _micLevel.value = 0f
             }
             updateTrackVolume()
-            if (resumeLocalMic && isRunning.get() && micPermissionGranted && !isCarOutputMode.get()) {
+            if (resumeLocalMic && isRunning.get() && micPermissionGranted && !isCarOutputMode.get() && micInputMode != MicInputMode.MUTE) {
                 ensureMicCaptureRunning()
             }
         }
     }
 
     fun onForegrounded() {
+        refreshBluetoothConnectionState()
         if (!isRunning.get()) return
         if (!isCarOutputMode.get()) {
-            configureBuiltInMicAudioRouting()
+            configureAudioRoutingForCurrentMode()
             registerAudioDeviceCallback()
         }
         synchronized(trackLock) {
@@ -185,7 +202,7 @@ class DuplexAudioEngine(context: Context) {
                 startPlaybackTrackLocked()
             }
         }
-        if (micPermissionGranted && !isCarOutputMode.get()) {
+        if (micPermissionGranted && !isCarOutputMode.get() && micInputMode != MicInputMode.MUTE) {
             ensureMicCaptureRunning()
         }
     }
@@ -215,6 +232,9 @@ class DuplexAudioEngine(context: Context) {
     }
 
     fun setPttPressed(pressed: Boolean) {
+        if (pressed && micInputMode == MicInputMode.MUTE) {
+            return
+        }
         if (pressed && isRunning.get() && micPermissionGranted) {
             ensureMicCaptureRunning()
         }
@@ -289,9 +309,11 @@ class DuplexAudioEngine(context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_BYTES_20MS * 4)
 
-        // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH so Bluetooth earphones stay in high-quality A2DP
-        // output mode and never force-switch microphone input to Bluetooth HFP/SCO.
-        val usage = AudioAttributes.USAGE_MEDIA
+        val usage = if (!isCarOutputMode.get() && micInputMode == MicInputMode.BLUETOOTH) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_MEDIA
+        }
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -319,6 +341,7 @@ class DuplexAudioEngine(context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun ensureMicCaptureRunning() {
+        if (micInputMode == MicInputMode.MUTE) return
         synchronized(micLock) {
             val existing = audioRecord
             val jobActive = captureJob?.isActive == true
@@ -336,15 +359,18 @@ class DuplexAudioEngine(context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun startMicCaptureLocked() {
+        if (micInputMode == MicInputMode.MUTE) return
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_BYTES_20MS * 4)
 
-        // VOICE_RECOGNITION avoids forcing Bluetooth HFP/SCO routing while preserving
-        // clean speech gain and noise suppression on the phone's built-in microphone.
-        val audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
+        val audioSource = if (micInputMode == MicInputMode.BLUETOOTH) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
 
         val record = try {
             AudioRecord(
@@ -363,13 +389,7 @@ class DuplexAudioEngine(context: Context) {
             return
         }
 
-        // Explicitly pin capture to the device's built-in microphone even when BT headsets are connected.
-        findBuiltInMicDevice()?.let { builtInMic ->
-            try {
-                record.preferredDevice = builtInMic
-            } catch (_: Exception) {
-            }
-        }
+        applyPreferredMicDevice(record)
 
         val sessionId = record.audioSessionId
         if (!isCarOutputMode.get() && AcousticEchoCanceler.isAvailable()) {
@@ -412,7 +432,7 @@ class DuplexAudioEngine(context: Context) {
                     if (consecutiveErrors >= 3) {
                         delay(150L)
                         synchronized(micLock) {
-                            if (audioRecord === record && isRunning.get() && micPermissionGranted) {
+                            if (audioRecord === record && isRunning.get() && micPermissionGranted && micInputMode != MicInputMode.MUTE) {
                                 stopMicCaptureLocked()
                                 startMicCaptureLocked()
                             }
@@ -481,7 +501,8 @@ class DuplexAudioEngine(context: Context) {
         audioRecord = null
     }
 
-    private fun findBuiltInMicDevice(): AudioDeviceInfo? {
+    private fun findPreferredMicDevice(mode: MicInputMode): AudioDeviceInfo? {
+        if (mode == MicInputMode.AUTO || mode == MicInputMode.MUTE) return null
         return try {
             val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             val candidates = inputs.map { dev ->
@@ -492,7 +513,7 @@ class DuplexAudioEngine(context: Context) {
                     productName = dev.productName?.toString().orEmpty()
                 )
             }
-            val preferredId = BuiltInMicRoutingPolicy.selectPreferredBuiltInMicId(candidates)
+            val preferredId = BuiltInMicRoutingPolicy.selectPreferredMicId(candidates, mode)
                 ?: return null
             inputs.firstOrNull { it.id == preferredId }
         } catch (_: Exception) {
@@ -500,15 +521,28 @@ class DuplexAudioEngine(context: Context) {
         }
     }
 
-    private fun repinBuiltInMicOnActiveRecord() {
+    private fun applyPreferredMicDevice(record: AudioRecord) {
+        try {
+            record.preferredDevice = findPreferredMicDevice(micInputMode)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun repinPreferredMicOnActiveRecord() {
         synchronized(micLock) {
             val record = audioRecord ?: return
-            findBuiltInMicDevice()?.let { builtInMic ->
-                try {
-                    record.preferredDevice = builtInMic
-                } catch (_: Exception) {
-                }
-            }
+            applyPreferredMicDevice(record)
+        }
+    }
+
+    private fun refreshBluetoothConnectionState() {
+        try {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            val hasBt = outputs.any { BuiltInMicRoutingPolicy.isBluetoothHeadsetType(it.type) } ||
+                inputs.any { BuiltInMicRoutingPolicy.isBluetoothHeadsetType(it.type) }
+            _isBluetoothAudioConnected.value = hasBt
+        } catch (_: Exception) {
         }
     }
 
@@ -530,14 +564,27 @@ class DuplexAudioEngine(context: Context) {
         deviceCallbackRegistered = false
     }
 
-    /**
-     * Ensures Bluetooth SCO/BLE communication routing is NEVER engaged so both AudioRecord
-     * and Android SpeechRecognizer always use the Pixel's built-in microphone, while playback
-     * continues to route to Bluetooth A2DP earphones (or speaker) via USAGE_MEDIA.
-     */
     @Suppress("DEPRECATION")
-    private fun configureBuiltInMicAudioRouting() {
+    private fun configureAudioRoutingForCurrentMode() {
         try {
+            if (micInputMode == MicInputMode.BLUETOOTH) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val btComm = audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    }
+                    if (btComm != null) {
+                        audioManager.setCommunicationDevice(btComm)
+                        return
+                    }
+                }
+                audioManager.startBluetoothSco()
+                audioManager.isBluetoothScoOn = true
+                return
+            }
+
+            // BUILTIN (default), AUTO, or MUTE: keep MODE_NORMAL & BT SCO cleared so A2DP stays high-quality.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
             }
@@ -553,8 +600,22 @@ class DuplexAudioEngine(context: Context) {
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun restoreNormalAudioRouting() {
-        configureBuiltInMicAudioRouting()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            }
+            @Suppress("DEPRECATION")
+            if (audioManager.isBluetoothScoOn) {
+                audioManager.isBluetoothScoOn = false
+            }
+            @Suppress("DEPRECATION")
+            try {
+                audioManager.stopBluetoothSco()
+            } catch (_: Exception) {
+            }
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+        }
     }
 }

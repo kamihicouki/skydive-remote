@@ -2,22 +2,30 @@ package jp.solutus.skydiveremote.ui
 
 import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -29,42 +37,31 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.KeyboardReturn
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.PanTool
-import androidx.compose.material.icons.filled.RocketLaunch
-import androidx.compose.material.icons.filled.SettingsEthernet
-import androidx.compose.material.icons.filled.Stars
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.TextFields
-import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,26 +73,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import jp.solutus.skydiveremote.audio.MicInputMode
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
-import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
+import jp.solutus.skydiveremote.tracking.FollowMode
 import jp.solutus.skydiveremote.voice.MacActiveTarget
 import jp.solutus.skydiveremote.voice.MicTriggerMode
 import jp.solutus.skydiveremote.voice.SkydiveInputMode
 import jp.solutus.skydiveremote.voice.VoiceTarget
-import jp.solutus.skydiveremote.voice.VoiceTargetRouter
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
+/**
+ * Skydive Remote v1.0 — "Less, but better" (Dieter Rams × Massimo Vignelli)
+ *
+ * Resting portrait view exposes ONLY 3 calm elements:
+ *   1. Full-bleed unobtrusive Mac display viewport
+ *   2. One quiet monochrome signal line (opens unified Instrument Sheet; quick-cycles mic input)
+ *   3. Tactile Voice & Touch deck (matte touch pad + single convex Braun-style voice button,
+ *      flanked by subtle `⌘` on-demand precision rail toggle and `拡大` viewport toggle)
+ */
 @Composable
 fun SkydiveRemoteScreen(
     viewModel: SkydiveRemoteViewModel,
@@ -118,6 +126,8 @@ fun SkydiveRemoteScreen(
     val isPttHeld by viewModel.isPttHeld.collectAsState()
     val selectedVoiceTarget by viewModel.selectedVoiceTarget.collectAsState()
     val micTriggerMode by viewModel.micTriggerMode.collectAsState()
+    val micInputMode by viewModel.micInputMode.collectAsState()
+    val isBluetoothAudioConnected by viewModel.isBluetoothAudioConnected.collectAsState()
     val skydiveInputMode by viewModel.skydiveInputMode.collectAsState()
     val voiceAutoSubmit by viewModel.voiceAutoSubmit.collectAsState()
     val isViewportExpanded by viewModel.isViewportExpanded.collectAsState()
@@ -134,8 +144,21 @@ fun SkydiveRemoteScreen(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var showConnectionSheet by rememberSaveable { mutableStateOf(true) }
+    var showInstrumentSheet by rememberSaveable { mutableStateOf(false) }
+    var showPrecisionRail by rememberSaveable { mutableStateOf(false) }
     var showQuickTextDialog by rememberSaveable { mutableStateOf(false) }
     var clockNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    // Virtual cursor position (0..1) for the matte thumb trackpad
+    var trackpadCursorX by remember { mutableFloatStateOf(0.5f) }
+    var trackpadCursorY by remember { mutableFloatStateOf(0.5f) }
+
+    LaunchedEffect(displayFrame?.cursorX, displayFrame?.cursorY) {
+        displayFrame?.let { frame ->
+            if (frame.cursorX in 0f..1f) trackpadCursorX = frame.cursorX
+            if (frame.cursorY in 0f..1f) trackpadCursorY = frame.cursorY
+        }
+    }
 
     LaunchedEffect(displayFrame?.timestampMs, annotationState.updatedAtMs, annotationState.active) {
         clockNowMs = System.currentTimeMillis()
@@ -145,7 +168,6 @@ fun SkydiveRemoteScreen(
         }
     }
 
-    val isFollowingAnnotation = followMode.usesAnnotation && annotationState.isFreshActive(clockNowMs)
     val isConnected = status == ConnectionStatus.CONNECTED
 
     LaunchedEffect(status, reconnectAttempt) {
@@ -170,69 +192,123 @@ fun SkydiveRemoteScreen(
         )
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(BgDark)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        TopStatusHeader(
-            status = status,
-            statusMessage = statusMessage,
-            remoteHostName = remoteHostName,
-            fps = fps,
-            rttMs = rttMs,
-            reconnectAttempt = reconnectAttempt,
-            isRemoteTouchEnabled = isRemoteTouchEnabled,
-            isViewportExpanded = isViewportExpanded,
-            streamQualityMode = streamQualityMode,
-            isSpeakerMuted = isSpeakerMuted,
-            onToggleConnectionSheet = { showConnectionSheet = !showConnectionSheet },
-            onToggleRemoteTouch = {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                viewModel.toggleRemoteTouchMode()
-            },
-            onToggleViewportExpanded = {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                viewModel.toggleViewportExpanded()
-            },
-            onOpenQuickText = {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                showQuickTextDialog = true
-            },
-            onCycleQualityMode = {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                viewModel.cycleStreamQualityMode()
-            },
-            onToggleMute = {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                viewModel.toggleSpeakerMute()
-            }
-        )
+        if (isLandscape && !isViewportExpanded) {
+            // Two-Handed Landscape Console (Calm Matte)
+            Row(modifier = Modifier.fillMaxSize()) {
+                LandscapeLeftGrip(
+                    enabled = isConnected,
+                    onSendKey = { key ->
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.sendRemoteKey(key)
+                    },
+                    onToggleSkydiveMic = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.triggerToggleSkydiveMic()
+                    },
+                    onOpenKeyboard = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        showQuickTextDialog = true
+                    },
+                    onEmergencyStop = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        viewModel.triggerEmergencyStop()
+                    }
+                )
 
-        val viewportContent: @Composable (Modifier) -> Unit = { boxModifier ->
-            Box(
-                modifier = boxModifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF05070A))
-                    .border(
-                        width = 1.dp,
-                        color = when {
-                            isPttHeld -> ActiveGreen
-                            isRemoteTouchEnabled -> AccentBlue.copy(alpha = 0.85f)
-                            isFollowingAnnotation -> AnnotationAmber.copy(alpha = 0.75f)
-                            else -> BorderDark
-                        },
-                        shape = RoundedCornerShape(14.dp)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    ViewportFrame(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        frame = displayFrame,
+                        followMode = followMode,
+                        annotationState = annotationState,
+                        nowMs = clockNowMs,
+                        isConnected = isConnected,
+                        isPttHeld = isPttHeld,
+                        isRemoteTouchEnabled = isRemoteTouchEnabled,
+                        isViewportExpanded = isViewportExpanded,
+                        onToggleViewportExpanded = viewModel::toggleViewportExpanded,
+                        onZoomDetailChanged = viewModel::setZoomDetailWanted,
+                        onRemoteClick = viewModel::sendRemoteClick,
+                        onRemoteScroll = viewModel::sendRemoteScroll
                     )
-            ) {
-                MacDisplayViewport(
+
+                    QuietSignalLine(
+                        status = status,
+                        remoteHostName = remoteHostName,
+                        selectedVoiceTarget = selectedVoiceTarget,
+                        macActiveTarget = macActiveTarget,
+                        micInputMode = micInputMode,
+                        isSpeakerMuted = isSpeakerMuted,
+                        isBluetoothAudioConnected = isBluetoothAudioConnected,
+                        isPttHeld = isPttHeld,
+                        onOpenSheet = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            if (isConnected) showInstrumentSheet = true else showConnectionSheet = true
+                        },
+                        onQuickCycleMic = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.cycleMicInputMode()
+                        }
+                    )
+                }
+
+                LandscapeRightGrip(
+                    isConnected = isConnected,
+                    hasMicPermission = hasMicPermission,
+                    isPttHeld = isPttHeld,
+                    micTriggerMode = micTriggerMode,
+                    micInputMode = micInputMode,
+                    isViewportExpanded = isViewportExpanded,
+                    onRequestMicPermission = onRequestMicPermission,
+                    onPttPress = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        viewModel.onPttPressed()
+                    },
+                    onPttRelease = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.onPttReleased()
+                    },
+                    onMicToggleTap = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        viewModel.onMicToggleTapped()
+                    },
+                    onToggleViewportExpanded = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.toggleViewportExpanded()
+                    },
+                    onOpenSheet = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        showInstrumentSheet = true
+                    }
+                )
+            }
+        } else {
+            // Portrait (Primary Calm 3-Element View) OR Fullscreen Expanded Mode
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Element 1: Full-Bleed Unobtrusive Mac Viewport
+                ViewportFrame(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                     frame = displayFrame,
                     followMode = followMode,
                     annotationState = annotationState,
                     nowMs = clockNowMs,
                     isConnected = isConnected,
+                    isPttHeld = isPttHeld,
                     isRemoteTouchEnabled = isRemoteTouchEnabled,
                     isViewportExpanded = isViewportExpanded,
                     onToggleViewportExpanded = viewModel::toggleViewportExpanded,
@@ -241,667 +317,978 @@ fun SkydiveRemoteScreen(
                     onRemoteScroll = viewModel::sendRemoteScroll
                 )
 
-                if (isViewportExpanded && !showConnectionSheet) {
-                    ExpandedFloatingMicHud(
+                if (!isViewportExpanded) {
+                    // Element 2: One Quiet Monochrome Signal Line
+                    QuietSignalLine(
+                        status = status,
+                        remoteHostName = remoteHostName,
+                        selectedVoiceTarget = selectedVoiceTarget,
+                        macActiveTarget = macActiveTarget,
+                        micInputMode = micInputMode,
+                        isSpeakerMuted = isSpeakerMuted,
+                        isBluetoothAudioConnected = isBluetoothAudioConnected,
+                        isPttHeld = isPttHeld,
+                        onOpenSheet = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            if (isConnected) showInstrumentSheet = true else showConnectionSheet = true
+                        },
+                        onQuickCycleMic = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.cycleMicInputMode()
+                        }
+                    )
+
+                    // On-Demand Two-Handed Precision Rail (Hidden at rest!)
+                    AnimatedVisibility(
+                        visible = showPrecisionRail,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        OnDemandPrecisionRail(
+                            enabled = isConnected,
+                            onSendKey = { key ->
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                viewModel.sendRemoteKey(key)
+                            },
+                            onToggleSkydiveMic = {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                viewModel.triggerToggleSkydiveMic()
+                            },
+                            onEmergencyStop = {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                viewModel.triggerEmergencyStop()
+                            },
+                            onOpenKeyboard = {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                showQuickTextDialog = true
+                            }
+                        )
+                    }
+
+                    // Element 3: Calm Tactile Voice & Touch Deck
+                    TactileVoiceDeck(
                         isConnected = isConnected,
                         hasMicPermission = hasMicPermission,
                         isPttHeld = isPttHeld,
                         micTriggerMode = micTriggerMode,
-                        selectedTarget = selectedVoiceTarget,
-                        skydiveInputMode = skydiveInputMode,
-                        macActiveTarget = macActiveTarget,
+                        micInputMode = micInputMode,
+                        micLevel = micLevel,
+                        selectedVoiceTarget = selectedVoiceTarget,
                         sttPartialText = sttPartialText,
-                        onCycleTarget = {
+                        showPrecisionRail = showPrecisionRail,
+                        isViewportExpanded = isViewportExpanded,
+                        onTogglePrecisionRail = {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            viewModel.cycleVoiceTarget()
+                            showPrecisionRail = !showPrecisionRail
                         },
-                        onToggleTriggerMode = {
+                        onToggleViewportExpanded = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.toggleViewportExpanded()
+                        },
+                        onToggleMicTriggerMode = {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             viewModel.toggleMicTriggerMode()
                         },
                         onRequestMicPermission = onRequestMicPermission,
-                        onHoldStart = viewModel::onPttPressed,
-                        onHoldEnd = viewModel::onPttReleased,
-                        onToggleTap = viewModel::onMicToggleTapped,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(12.dp)
+                        onPttPress = {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            viewModel.onPttPressed()
+                        },
+                        onPttRelease = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.onPttReleased()
+                        },
+                        onMicToggleTap = {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            viewModel.onMicToggleTapped()
+                        },
+                        onTrackpadMove = { dxNorm, dyNorm ->
+                            trackpadCursorX = (trackpadCursorX + dxNorm).coerceIn(0.01f, 0.99f)
+                            trackpadCursorY = (trackpadCursorY + dyNorm).coerceIn(0.01f, 0.99f)
+                        },
+                        onTrackpadTap = {
+                            if (isConnected) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                viewModel.sendRemoteClick(trackpadCursorX, trackpadCursorY, rightButton = false, clicks = 1)
+                            }
+                        },
+                        onTrackpadDoubleTap = {
+                            if (isConnected) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                viewModel.sendRemoteClick(trackpadCursorX, trackpadCursorY, rightButton = false, clicks = 2)
+                            }
+                        },
+                        onTrackpadLongPress = {
+                            if (isConnected) {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                viewModel.sendRemoteClick(trackpadCursorX, trackpadCursorY, rightButton = true, clicks = 1)
+                            }
+                        }
                     )
                 }
+            }
+        }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = actionToast != null && !showConnectionSheet,
-                    modifier = Modifier
-                        .align(if (isViewportExpanded) Alignment.TopStart else Alignment.BottomCenter)
-                        .padding(horizontal = 10.dp, vertical = 10.dp)
-                ) {
-                    Surface(
-                        color = Color(0xDD111827),
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Text(
-                            text = actionToast.orEmpty(),
-                            color = TextPrimary,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
-                    }
-                }
+        // Minimal Floating Controls ONLY in Fullscreen Expanded Mode
+        if (isViewportExpanded && !showConnectionSheet && !showInstrumentSheet) {
+            ExpandedMinimalOverlay(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 18.dp, start = 20.dp, end = 20.dp),
+                isConnected = isConnected,
+                hasMicPermission = hasMicPermission,
+                isPttHeld = isPttHeld,
+                micTriggerMode = micTriggerMode,
+                micInputMode = micInputMode,
+                selectedVoiceTarget = selectedVoiceTarget,
+                sttPartialText = sttPartialText,
+                onRequestMicPermission = onRequestMicPermission,
+                onPttPress = {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    viewModel.onPttPressed()
+                },
+                onPttRelease = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.onPttReleased()
+                },
+                onMicToggleTap = {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    viewModel.onMicToggleTapped()
+                },
+                onOpenSheet = { showInstrumentSheet = true },
+                onExitExpanded = { viewModel.setViewportExpanded(false) }
+            )
+        }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showConnectionSheet,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                ) {
+        // Unified Instrument Sheet (Progressive Disclosure)
+        if (showInstrumentSheet) {
+            UnifiedInstrumentSheet(
+                status = status,
+                remoteHostName = remoteHostName,
+                fps = fps,
+                rttMs = rttMs,
+                selectedVoiceTarget = selectedVoiceTarget,
+                skydiveInputMode = skydiveInputMode,
+                micInputMode = micInputMode,
+                micTriggerMode = micTriggerMode,
+                voiceAutoSubmit = voiceAutoSubmit,
+                isSpeakerMuted = isSpeakerMuted,
+                isBluetoothAudioConnected = isBluetoothAudioConnected,
+                isRemoteTouchEnabled = isRemoteTouchEnabled,
+                followMode = followMode,
+                streamQualityMode = streamQualityMode,
+                onSelectTarget = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.selectVoiceTarget(it)
+                },
+                onToggleSkydiveInputMode = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleSkydiveInputMode()
+                },
+                onSelectMicInputMode = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.selectMicInputMode(it)
+                },
+                onToggleSpeakerMute = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleSpeakerMute()
+                },
+                onToggleMicTriggerMode = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleMicTriggerMode()
+                },
+                onToggleVoiceAutoSubmit = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleVoiceAutoSubmit()
+                },
+                onToggleRemoteTouch = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.toggleRemoteTouchMode()
+                },
+                onCycleFollowMode = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.cycleFollowMode()
+                },
+                onCycleQualityMode = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.cycleStreamQualityMode()
+                },
+                onOpenConnection = {
+                    showInstrumentSheet = false
+                    showConnectionSheet = true
+                },
+                onDismiss = { showInstrumentSheet = false }
+            )
+        }
+
+        // Connection Sheet Overlay (Only when disconnected or opened from Instrument Sheet)
+        if (showConnectionSheet) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .clickable(enabled = isConnected) { showConnectionSheet = false }
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(modifier = Modifier.clickable(enabled = false) {}) {
                     ConnectionSettingsOverlay(
                         endpointText = endpointText,
                         tokenText = tokenText,
                         status = status,
                         isAutoReconnecting = reconnectAttempt > 0,
                         savedProfiles = savedProfiles,
-                        discoveredHosts = discoveredHosts.map { "${it.serviceName} (${it.endpoint})" to it.endpoint },
+                        discoveredHosts = discoveredHosts.map { it.name to it.endpoint },
                         onEndpointChange = viewModel::updateEndpoint,
                         onTokenChange = viewModel::updateToken,
                         onSaveProfile = viewModel::saveCurrentProfile,
                         onSelectProfile = viewModel::connectToProfile,
                         onDeleteProfile = viewModel::deleteProfile,
-                        onConnect = { ep -> viewModel.connect(ep) },
+                        onConnect = { override -> viewModel.connect(override) },
                         onDisconnect = viewModel::disconnect
                     )
                 }
             }
         }
 
-        val controlContent: @Composable (Modifier) -> Unit = { panelModifier ->
-            RemoteControlsPanel(
-                isConnected = isConnected,
-                hasMicPermission = hasMicPermission,
-                isPttHeld = isPttHeld,
-                micLevel = micLevel,
-                selectedVoiceTarget = selectedVoiceTarget,
-                micTriggerMode = micTriggerMode,
-                skydiveInputMode = skydiveInputMode,
-                voiceAutoSubmit = voiceAutoSubmit,
-                macActiveTarget = macActiveTarget,
-                sttPartialText = sttPartialText,
-                followLabel = if (isFollowingAnnotation) "注釈追従中" else followMode.buttonLabel,
-                followActive = followMode.isEnabled,
-                followHighlighted = isFollowingAnnotation,
-                onSelectVoiceTarget = { target ->
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.selectVoiceTarget(target)
-                },
-                onToggleMicTriggerMode = {
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.toggleMicTriggerMode()
-                },
-                onToggleSkydiveInputMode = {
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.toggleSkydiveInputMode()
-                },
-                onToggleVoiceAutoSubmit = {
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.toggleVoiceAutoSubmit()
-                },
-                onCycleFollowMode = {
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.cycleFollowMode()
-                },
-                onToggleSkydive = {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                    viewModel.triggerToggleSkydive()
-                },
-                onToggleSkydiveMic = {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                    viewModel.triggerToggleSkydiveMic()
-                },
-                onEmergencyStop = {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                    viewModel.triggerEmergencyStop()
-                },
-                onRequestMicPermission = onRequestMicPermission,
-                onPttStart = viewModel::onPttPressed,
-                onPttEnd = viewModel::onPttReleased,
-                onMicToggleTap = viewModel::onMicToggleTapped,
-                modifier = panelModifier
-            )
-        }
-
-        if (isViewportExpanded) {
-            viewportContent(
-                Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
-            )
-        } else if (isLandscape) {
-            Row(
+        // Quiet Minimal Toast
+        if (actionToast != null) {
+            Surface(
+                color = CardDark.copy(alpha = 0.96f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, BorderDark),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp, start = 20.dp, end = 20.dp)
             ) {
-                viewportContent(
-                    Modifier
-                        .weight(0.58f)
-                        .fillMaxHeight()
-                )
-                controlContent(
-                    Modifier
-                        .weight(0.42f)
-                        .fillMaxHeight()
+                Text(
+                    text = actionToast.orEmpty(),
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                 )
             }
-        } else {
-            viewportContent(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(0.50f)
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
-            )
-            controlContent(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(0.50f)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            )
+        }
+
+        // Subtle status banner when reconnecting
+        if (!isConnected && !showConnectionSheet && statusMessage.isNotBlank()) {
+            Surface(
+                color = PanelDark.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, BorderDark),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+                    .clickable { showConnectionSheet = true }
+            ) {
+                Text(
+                    text = statusMessage,
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun TopStatusHeader(
-    status: ConnectionStatus,
-    statusMessage: String,
-    remoteHostName: String,
-    fps: Int,
-    rttMs: Long?,
-    reconnectAttempt: Int,
+private fun ViewportFrame(
+    modifier: Modifier,
+    frame: jp.solutus.skydiveremote.network.DisplayFrame?,
+    followMode: FollowMode,
+    annotationState: AnnotationState,
+    nowMs: Long,
+    isConnected: Boolean,
+    isPttHeld: Boolean,
     isRemoteTouchEnabled: Boolean,
     isViewportExpanded: Boolean,
-    streamQualityMode: StreamQualityMode,
-    isSpeakerMuted: Boolean,
-    onToggleConnectionSheet: () -> Unit,
-    onToggleRemoteTouch: () -> Unit,
     onToggleViewportExpanded: () -> Unit,
-    onOpenQuickText: () -> Unit,
-    onCycleQualityMode: () -> Unit,
-    onToggleMute: () -> Unit
+    onZoomDetailChanged: (Boolean) -> Unit,
+    onRemoteClick: (normX: Float, normY: Float, rightButton: Boolean, clicks: Int) -> Unit,
+    onRemoteScroll: (dx: Int, dy: Int, normX: Float?, normY: Float?) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+    val borderColor by animateColorAsState(
+        targetValue = if (isPttHeld) SignalOrange else BorderDark,
+        animationSpec = tween(160),
+        label = "viewportBorder"
+    )
+    Box(
+        modifier = modifier
+            .background(Color(0xFF0A0B0E))
+            .border(width = if (isPttHeld) 1.5.dp else 0.5.dp, color = borderColor)
     ) {
-        Surface(
-            color = PanelDark,
-            shape = RoundedCornerShape(50),
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .clickable(onClick = onToggleConnectionSheet)
-        ) {
+        MacDisplayViewport(
+            frame = frame,
+            followMode = followMode,
+            annotationState = annotationState,
+            nowMs = nowMs,
+            isConnected = isConnected,
+            isRemoteTouchEnabled = isRemoteTouchEnabled,
+            isViewportExpanded = isViewportExpanded,
+            onToggleViewportExpanded = onToggleViewportExpanded,
+            onZoomDetailChanged = onZoomDetailChanged,
+            onRemoteClick = onRemoteClick,
+            onRemoteScroll = onRemoteScroll
+        )
+    }
+}
+
+@Composable
+private fun QuietSignalLine(
+    status: ConnectionStatus,
+    remoteHostName: String,
+    selectedVoiceTarget: VoiceTarget,
+    macActiveTarget: MacActiveTarget,
+    micInputMode: MicInputMode,
+    isSpeakerMuted: Boolean,
+    isBluetoothAudioConnected: Boolean,
+    isPttHeld: Boolean,
+    onOpenSheet: () -> Unit,
+    onQuickCycleMic: () -> Unit
+) {
+    val isConnected = status == ConnectionStatus.CONNECTED
+    val targetLabel = if (selectedVoiceTarget == VoiceTarget.AUTO) {
+        macActiveTarget.displayAppName
+    } else {
+        selectedVoiceTarget.label
+    }
+    val spkLabel = when {
+        isSpeakerMuted -> "消音"
+        isBluetoothAudioConnected -> if (micInputMode == MicInputMode.BLUETOOTH) "BT SCO" else "BT A2DP"
+        else -> "Pixel"
+    }
+    val isScoWarning = micInputMode == MicInputMode.BLUETOOTH && isBluetoothAudioConnected
+
+    Surface(
+        color = PanelDark,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
             Row(
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val dotColor = when {
-                    status == ConnectionStatus.CONNECTED -> ActiveGreen
-                    status == ConnectionStatus.CONNECTING || reconnectAttempt > 0 -> AnnotationAmber
-                    status == ConnectionStatus.ERROR -> DangerRed
-                    else -> TextMuted
-                }
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
-                )
-                Spacer(modifier = Modifier.width(7.dp))
-                val title = if (status == ConnectionStatus.CONNECTED) {
-                    buildString {
-                        append(remoteHostName.ifEmpty { "MacBook" })
-                        append(" · ${fps}fps")
-                        rttMs?.let { append(" · ${it}ms") }
+                        .weight(1f)
+                        .clickable { onOpenSheet() },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    isPttHeld -> SignalOrange
+                                    isConnected -> TextPrimary.copy(alpha = 0.72f)
+                                    else -> TextFaint
+                                }
+                            )
+                    )
+                    if (isConnected) {
+                        Text(
+                            text = targetLabel,
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text("·", color = TextFaint, fontSize = 12.sp)
+                        Text(
+                            text = micInputMode.label,
+                            color = if (isScoWarning || micInputMode == MicInputMode.MUTE) SignalOrange else TextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                        Text("·", color = TextFaint, fontSize = 12.sp)
+                        Text(
+                            text = spkLabel,
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    } else {
+                        Text(
+                            text = if (remoteHostName.isNotBlank()) "$remoteHostName（未接続）" else "Mac へ接続",
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
                     }
-                } else {
-                    statusMessage
                 }
-                Text(
-                    text = title,
-                    color = TextPrimary,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.width(5.dp))
-                Icon(
-                    imageVector = Icons.Default.SettingsEthernet,
-                    contentDescription = "接続設定",
-                    tint = TextMuted,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-        }
 
-        Spacer(modifier = Modifier.width(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Instant 1-tap Mic Source switcher without opening sheet
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onQuickCycleMic() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = micInputMode.shortLabel,
+                            color = if (micInputMode == MicInputMode.BUILTIN) TextMuted else SignalOrange,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                color = if (isViewportExpanded) Color(0xFF1E3A8A) else PanelDark,
-                shape = CircleShape,
-                modifier = Modifier.size(30.dp)
-            ) {
-                IconButton(onClick = onToggleViewportExpanded) {
-                    Icon(
-                        imageVector = if (isViewportExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                        contentDescription = "拡大表示切替",
-                        tint = if (isViewportExpanded) Color(0xFF93C5FD) else TextPrimary,
-                        modifier = Modifier.size(17.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenSheet() }
+                            .padding(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "ルーティング設定を開く",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
-
-            Surface(
-                color = if (isRemoteTouchEnabled) Color(0xFF1E3A8A) else PanelDark,
-                shape = CircleShape,
-                modifier = Modifier.size(30.dp)
-            ) {
-                IconButton(onClick = onToggleRemoteTouch) {
-                    Icon(
-                        imageVector = Icons.Default.TouchApp,
-                        contentDescription = "タッチ操作モード切替",
-                        tint = if (isRemoteTouchEnabled) Color(0xFF93C5FD) else TextPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            Surface(
-                color = PanelDark,
-                shape = CircleShape,
-                modifier = Modifier.size(30.dp)
-            ) {
-                IconButton(onClick = onOpenQuickText) {
-                    Icon(
-                        imageVector = Icons.Default.Keyboard,
-                        contentDescription = "テキスト・キー送信",
-                        tint = TextPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            val badgeColor = when (streamQualityMode) {
-                StreamQualityMode.AUTO_ADAPTIVE -> ActiveGreen
-                StreamQualityMode.H264_HARDWARE -> Color(0xFFA78BFA)
-                StreamQualityMode.LAN_HIGH -> AccentBlue
-                StreamQualityMode.MOBILE_SAVER -> Color(0xFFFBBF24)
-            }
-            Surface(
-                color = PanelDark,
-                shape = RoundedCornerShape(50),
-                modifier = Modifier.clickable(onClick = onCycleQualityMode)
-            ) {
-                Text(
-                    text = streamQualityMode.badgeLabel,
-                    color = badgeColor,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                )
-            }
-
-            Surface(
-                color = PanelDark,
-                shape = CircleShape,
-                modifier = Modifier.size(30.dp)
-            ) {
-                IconButton(onClick = onToggleMute) {
-                    Icon(
-                        imageVector = if (isSpeakerMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
-                        contentDescription = "Mac音声ミュート切替",
-                        tint = if (isSpeakerMuted) DangerRed else TextPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
+            HorizontalDivider(thickness = 0.5.dp, color = BorderDark)
         }
     }
 }
 
 @Composable
-private fun RemoteControlsPanel(
+private fun OnDemandPrecisionRail(
+    enabled: Boolean,
+    onSendKey: (String) -> Unit,
+    onToggleSkydiveMic: () -> Unit,
+    onEmergencyStop: () -> Unit,
+    onOpenKeyboard: () -> Unit
+) {
+    Surface(
+        color = PanelDark,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PrecisionKeyChip("Sky ⌘D", enabled = enabled, accent = false, onClick = onToggleSkydiveMic)
+                PrecisionKeyChip("⏎", enabled = enabled, accent = false, onClick = { onSendKey("enter") })
+                PrecisionKeyChip("Tab", enabled = enabled, accent = false, onClick = { onSendKey("tab") })
+                PrecisionKeyChip("Esc", enabled = enabled, accent = false, onClick = { onSendKey("escape") })
+                PrecisionKeyChip("⌫", enabled = enabled, accent = false, onClick = { onSendKey("backspace") })
+                PrecisionKeyChip("↑", enabled = enabled, accent = false, onClick = { onSendKey("up") })
+                PrecisionKeyChip("↓", enabled = enabled, accent = false, onClick = { onSendKey("down") })
+                PrecisionKeyChip("⌨ 入力", enabled = enabled, accent = false, onClick = onOpenKeyboard)
+                PrecisionKeyChip("停止 ⇧⌘.", enabled = enabled, accent = true, onClick = onEmergencyStop)
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = BorderDark)
+        }
+    }
+}
+
+@Composable
+private fun PrecisionKeyChip(
+    label: String,
+    enabled: Boolean,
+    accent: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = CardDark,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(0.5.dp, if (accent) SignalOrange.copy(alpha = 0.55f) else BorderDark),
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = when {
+                !enabled -> TextFaint
+                accent -> SignalOrange
+                else -> TextPrimary
+            },
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun TactileVoiceDeck(
     isConnected: Boolean,
     hasMicPermission: Boolean,
     isPttHeld: Boolean,
+    micTriggerMode: MicTriggerMode,
+    micInputMode: MicInputMode,
     micLevel: Float,
     selectedVoiceTarget: VoiceTarget,
-    micTriggerMode: MicTriggerMode,
-    skydiveInputMode: SkydiveInputMode,
-    voiceAutoSubmit: Boolean,
-    macActiveTarget: MacActiveTarget,
     sttPartialText: String,
-    followLabel: String,
-    followActive: Boolean,
-    followHighlighted: Boolean,
-    onSelectVoiceTarget: (VoiceTarget) -> Unit,
+    showPrecisionRail: Boolean,
+    isViewportExpanded: Boolean,
+    onTogglePrecisionRail: () -> Unit,
+    onToggleViewportExpanded: () -> Unit,
     onToggleMicTriggerMode: () -> Unit,
-    onToggleSkydiveInputMode: () -> Unit,
-    onToggleVoiceAutoSubmit: () -> Unit,
-    onCycleFollowMode: () -> Unit,
-    onToggleSkydive: () -> Unit,
-    onToggleSkydiveMic: () -> Unit,
-    onEmergencyStop: () -> Unit,
     onRequestMicPermission: () -> Unit,
-    onPttStart: () -> Unit,
-    onPttEnd: () -> Unit,
+    onPttPress: () -> Unit,
+    onPttRelease: () -> Unit,
     onMicToggleTap: () -> Unit,
-    modifier: Modifier = Modifier
+    onTrackpadMove: (dxNorm: Float, dyNorm: Float) -> Unit,
+    onTrackpadTap: () -> Unit,
+    onTrackpadDoubleTap: () -> Unit,
+    onTrackpadLongPress: () -> Unit
 ) {
-    val effectiveRoute = remember(selectedVoiceTarget, macActiveTarget, skydiveInputMode) {
-        VoiceTargetRouter.resolve(selectedVoiceTarget, macActiveTarget, skydiveInputMode)
-    }
-    val isTargetingSkydive = remember(selectedVoiceTarget, macActiveTarget) {
-        VoiceTargetRouter.isTargetingSkydive(selectedVoiceTarget, macActiveTarget)
-    }
-    val activeAccent = voiceTargetAccentColor(selectedVoiceTarget)
+    val currentMove by rememberUpdatedState(onTrackpadMove)
+    val currentTap by rememberUpdatedState(onTrackpadTap)
+    val currentDoubleTap by rememberUpdatedState(onTrackpadDoubleTap)
+    val currentLongPress by rememberUpdatedState(onTrackpadLongPress)
 
     Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgDark)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // 1. Quick Mac & Skydive shortcut row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        // Seamless Matte Touch Surface / Live Voice Assistant Transcript Bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(PanelDark)
+                .border(
+                    width = 0.5.dp,
+                    color = if (isPttHeld) SignalOrange.copy(alpha = 0.6f) else BorderDark,
+                    shape = RoundedCornerShape(16.dp)
+                )
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { currentTap() },
+                        onDoubleTap = { currentDoubleTap() },
+                        onLongPress = { currentLongPress() }
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        currentMove(dragAmount.x / (w * 1.3f), dragAmount.y / (h * 2.2f))
+                    }
+                }
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center
         ) {
-            QuickActionButton(
-                label = followLabel,
-                icon = Icons.Default.CenterFocusStrong,
-                active = followActive,
-                highlighted = followHighlighted,
-                enabled = true,
-                onClick = onCycleFollowMode,
-                modifier = Modifier.weight(1.26f)
-            )
-            QuickActionButton(
-                label = "⌃Space",
-                icon = Icons.Default.OpenInNew,
-                active = macActiveTarget.skydiveOverlayState == "active_composer",
-                enabled = isConnected,
-                onClick = onToggleSkydive,
-                modifier = Modifier.weight(0.82f)
-            )
-            QuickActionButton(
-                label = if (macActiveTarget.isSkydiveMicUnmuted) "Sky ⌘D ON" else "Sky ⌘D",
-                icon = if (macActiveTarget.isSkydiveMicUnmuted) Icons.Default.GraphicEq else Icons.Default.MicOff,
-                active = macActiveTarget.isSkydiveMicUnmuted,
-                enabled = isConnected,
-                onClick = onToggleSkydiveMic,
-                modifier = Modifier.weight(0.92f)
-            )
-            FilledTonalButton(
-                onClick = onEmergencyStop,
-                enabled = isConnected,
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = Color(0xFF3B1219),
-                    contentColor = Color(0xFFFCA5A5),
-                    disabledContainerColor = Color(0xFF1F171A),
-                    disabledContentColor = TextMuted
-                ),
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                shape = RoundedCornerShape(12.dp),
+            if (isPttHeld) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = sttPartialText.ifBlank { "${selectedVoiceTarget.label} へ入力中…" },
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { micLevel.coerceIn(0.05f, 1f) },
+                        color = SignalOrange,
+                        trackColor = BorderDark,
+                        modifier = Modifier
+                            .fillMaxWidth(0.55f)
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                }
+            } else {
+                Text(
+                    text = if (isConnected) "なぞってカーソル移動 · タップでクリック" else "Mac との接続を待機中",
+                    color = TextFaint,
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Primary Row: Left `⌘` Precision Toggle · Center Braun Tactile Voice Button · Right Expand
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Left subtle affordance: On-demand Precision Rail
+            Box(
                 modifier = Modifier
-                    .weight(0.75f)
-                    .height(38.dp)
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .background(if (showPrecisionRail) CardDark else Color.Transparent)
+                    .border(
+                        width = if (showPrecisionRail) 1.dp else 0.dp,
+                        color = if (showPrecisionRail) SignalOrange.copy(alpha = 0.6f) else Color.Transparent,
+                        shape = CircleShape
+                    )
+                    .clickable { onTogglePrecisionRail() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "⌘",
+                    color = if (showPrecisionRail) SignalOrange else TextMuted,
+                    fontSize = 18.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            // Centerpiece: Single Convex Braun ET 66-Style Tactile Voice Button
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                BraunTactileVoiceButton(
+                    size = 70.dp,
+                    isConnected = isConnected,
+                    hasMicPermission = hasMicPermission,
+                    isPttHeld = isPttHeld,
+                    micTriggerMode = micTriggerMode,
+                    micInputMode = micInputMode,
+                    onRequestMicPermission = onRequestMicPermission,
+                    onPttPress = onPttPress,
+                    onPttRelease = onPttRelease,
+                    onMicToggleTap = onMicToggleTap
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = when {
+                        !hasMicPermission -> "マイク許可"
+                        micInputMode == MicInputMode.MUTE -> "消音中"
+                        isPttHeld && micTriggerMode == MicTriggerMode.TOGGLE -> "タップで送信"
+                        isPttHeld -> "離して送信"
+                        micTriggerMode == MicTriggerMode.HOLD -> "押して話す"
+                        else -> "タップで録音"
+                    },
+                    color = if (isPttHeld) SignalOrange else TextFaint,
+                    fontSize = 10.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onToggleMicTriggerMode() }
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            // Right subtle affordance: Fullscreen Expand / Zoom
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .clickable { onToggleViewportExpanded() },
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.Stop,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp)
+                    imageVector = if (isViewportExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                    contentDescription = "拡大表示",
+                    tint = TextMuted,
+                    modifier = Modifier.size(20.dp)
                 )
-                Spacer(modifier = Modifier.width(2.dp))
-                Text("停止", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
             }
         }
+    }
+}
 
-        // 2. Live Mac status + Hold/Toggle switch + Skydive Voice/Text & Enter switch
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
-            ) {
-                val dotColor = when {
-                    !isConnected -> TextMuted
-                    macActiveTarget.isSkydiveMicUnmuted -> ActiveGreen
-                    else -> activeAccent
+@Composable
+private fun BraunTactileVoiceButton(
+    size: Dp,
+    isConnected: Boolean,
+    hasMicPermission: Boolean,
+    isPttHeld: Boolean,
+    micTriggerMode: MicTriggerMode,
+    micInputMode: MicInputMode,
+    onRequestMicPermission: () -> Unit,
+    onPttPress: () -> Unit,
+    onPttRelease: () -> Unit,
+    onMicToggleTap: () -> Unit
+) {
+    val currentConnected by rememberUpdatedState(isConnected)
+    val currentHasPermission by rememberUpdatedState(hasMicPermission)
+    val currentTriggerMode by rememberUpdatedState(micTriggerMode)
+    val currentOnRequestPerm by rememberUpdatedState(onRequestMicPermission)
+    val currentOnPress by rememberUpdatedState(onPttPress)
+    val currentOnRelease by rememberUpdatedState(onPttRelease)
+    val currentOnToggle by rememberUpdatedState(onMicToggleTap)
+
+    val infiniteTransition = rememberInfiniteTransition(label = "voiceRing")
+    val pulseAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 0.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(750),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "voiceRingAlpha"
+    )
+
+    val fillBrush = when {
+        isPttHeld -> Brush.verticalGradient(listOf(Color(0xFFF06A38), Color(0xFFD94E1F)))
+        else -> Brush.verticalGradient(listOf(Color(0xFF272B33), Color(0xFF1B1E24)))
+    }
+    val ringColor = when {
+        isPttHeld -> SignalOrange.copy(alpha = pulseAlpha)
+        else -> Color.White.copy(alpha = 0.08f)
+    }
+
+    Box(
+        modifier = Modifier
+            .size(size + 8.dp)
+            .clip(CircleShape)
+            .border(width = if (isPttHeld) 2.dp else 1.dp, color = ringColor, shape = CircleShape)
+            .padding(4.dp)
+            .clip(CircleShape)
+            .background(fillBrush)
+            .pointerInput(micTriggerMode) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    if (!currentHasPermission) {
+                        waitForUpOrCancellation()
+                        currentOnRequestPerm()
+                        return@awaitEachGesture
+                    }
+                    if (!currentConnected) {
+                        waitForUpOrCancellation()
+                        return@awaitEachGesture
+                    }
+                    if (currentTriggerMode == MicTriggerMode.HOLD) {
+                        currentOnPress()
+                        waitForUpOrCancellation()
+                        currentOnRelease()
+                    } else {
+                        val up = waitForUpOrCancellation()
+                        if (up != null) {
+                            currentOnToggle()
+                        }
+                    }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
-                )
-                Spacer(modifier = Modifier.width(5.dp))
-                val frontLabel = if (!isConnected) {
-                    "音声入力先を選択"
-                } else {
-                    macActiveTarget.displayAppName
-                }
-                Text(
-                    text = frontLabel,
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        val icon = when {
+            micInputMode == MicInputMode.MUTE -> Icons.Default.MicOff
+            isPttHeld && micTriggerMode == MicTriggerMode.TOGGLE -> Icons.Default.Stop
+            isPttHeld -> Icons.Default.GraphicEq
+            else -> Icons.Default.Mic
+        }
+        Icon(
+            imageVector = icon,
+            contentDescription = "音声入力",
+            tint = when {
+                isPttHeld -> Color.White
+                micInputMode == MicInputMode.MUTE -> TextFaint
+                isConnected -> TextPrimary
+                else -> TextFaint
+            },
+            modifier = Modifier.size(if (size >= 64.dp) 26.dp else 22.dp)
+        )
+    }
+}
 
-            Spacer(modifier = Modifier.width(5.dp))
+@Composable
+private fun LandscapeLeftGrip(
+    enabled: Boolean,
+    onSendKey: (String) -> Unit,
+    onToggleSkydiveMic: () -> Unit,
+    onOpenKeyboard: () -> Unit,
+    onEmergencyStop: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(92.dp)
+            .fillMaxHeight()
+            .background(PanelDark)
+            .border(width = 0.5.dp, color = BorderDark)
+            .padding(8.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            PrecisionKeyChip("Sky ⌘D", enabled = enabled, accent = false, onClick = onToggleSkydiveMic)
+            PrecisionKeyChip("⏎ Enter", enabled = enabled, accent = false, onClick = { onSendKey("enter") })
+            PrecisionKeyChip("Tab", enabled = enabled, accent = false, onClick = { onSendKey("tab") })
+            PrecisionKeyChip("Esc", enabled = enabled, accent = false, onClick = { onSendKey("escape") })
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            PrecisionKeyChip("⌨ 入力", enabled = enabled, accent = false, onClick = onOpenKeyboard)
+            PrecisionKeyChip("停止", enabled = enabled, accent = true, onClick = onEmergencyStop)
+        }
+    }
+}
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val isToggle = micTriggerMode == MicTriggerMode.TOGGLE
-                CompactSettingChip(
-                    label = micTriggerMode.shortLabel,
-                    icon = if (isToggle) Icons.Default.Lock else Icons.Default.PanTool,
-                    active = isToggle,
-                    activeBg = Color(0xFF1E3A8A),
-                    activeBorder = AccentBlue,
-                    activeText = Color(0xFF93C5FD),
-                    onClick = onToggleMicTriggerMode
-                )
-
-                if (isTargetingSkydive) {
-                    val isTextMode = skydiveInputMode == SkydiveInputMode.TEXT_DICTATION
-                    CompactSettingChip(
-                        label = if (isTextMode) "文字" else "音声",
-                        icon = if (isTextMode) Icons.Default.TextFields else Icons.Default.GraphicEq,
-                        active = !isTextMode,
-                        activeBg = Color(0xFF0C4A6E),
-                        activeBorder = Color(0xFF38BDF8),
-                        activeText = Color(0xFFBAE6FD),
-                        onClick = onToggleSkydiveInputMode
-                    )
-                }
-
-                if (effectiveRoute is EffectiveVoiceRoute.TextDictation) {
-                    CompactSettingChip(
-                        label = if (voiceAutoSubmit) "⏎ ON" else "⏎ OFF",
-                        icon = Icons.Default.KeyboardReturn,
-                        active = voiceAutoSubmit,
-                        activeBg = Color(0xFF064E3B),
-                        activeBorder = ActiveGreen.copy(alpha = 0.65f),
-                        activeText = Color(0xFF6EE7B7),
-                        onClick = onToggleVoiceAutoSubmit
-                    )
-                }
-            }
+@Composable
+private fun LandscapeRightGrip(
+    isConnected: Boolean,
+    hasMicPermission: Boolean,
+    isPttHeld: Boolean,
+    micTriggerMode: MicTriggerMode,
+    micInputMode: MicInputMode,
+    isViewportExpanded: Boolean,
+    onRequestMicPermission: () -> Unit,
+    onPttPress: () -> Unit,
+    onPttRelease: () -> Unit,
+    onMicToggleTap: () -> Unit,
+    onToggleViewportExpanded: () -> Unit,
+    onOpenSheet: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(100.dp)
+            .fillMaxHeight()
+            .background(PanelDark)
+            .border(width = 0.5.dp, color = BorderDark)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(
+                imageVector = Icons.Default.Tune,
+                contentDescription = "設定",
+                tint = TextMuted,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clickable { onOpenSheet() }
+            )
+            Icon(
+                imageVector = if (isViewportExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                contentDescription = "拡大",
+                tint = TextMuted,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clickable { onToggleViewportExpanded() }
+            )
         }
 
-        // 3. Plan A: High-visibility 4-column Target Chips
-        VoiceTargetSelectorRow(
-            selectedTarget = selectedVoiceTarget,
-            onSelect = onSelectVoiceTarget,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        // 4. Mic level meter
-        LinearProgressIndicator(
-            progress = { if (isPttHeld) micLevel else 0f },
-            color = if (isPttHeld) ActiveGreen else activeAccent,
-            trackColor = CardDark,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(5.dp)
-                .clip(RoundedCornerShape(4.dp))
-        )
-
-        // 5. Large Push-to-Talk / Toggle-to-Talk pad
-        PushToTalkPad(
+        BraunTactileVoiceButton(
+            size = 60.dp,
             isConnected = isConnected,
             hasMicPermission = hasMicPermission,
             isPttHeld = isPttHeld,
             micTriggerMode = micTriggerMode,
-            selectedTarget = selectedVoiceTarget,
-            effectiveRoute = effectiveRoute,
-            sttPartialText = sttPartialText,
+            micInputMode = micInputMode,
             onRequestMicPermission = onRequestMicPermission,
-            onPressStart = onPttStart,
-            onPressEnd = onPttEnd,
-            onToggleTap = onMicToggleTap,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+            onPttPress = onPttPress,
+            onPttRelease = onPttRelease,
+            onMicToggleTap = onMicToggleTap
+        )
+
+        Text(
+            text = micInputMode.shortLabel,
+            color = TextFaint,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
         )
     }
 }
 
 @Composable
-private fun CompactSettingChip(
-    label: String,
-    icon: ImageVector,
-    active: Boolean,
-    activeBg: Color,
-    activeBorder: Color,
-    activeText: Color,
-    onClick: () -> Unit
+private fun ExpandedMinimalOverlay(
+    modifier: Modifier,
+    isConnected: Boolean,
+    hasMicPermission: Boolean,
+    isPttHeld: Boolean,
+    micTriggerMode: MicTriggerMode,
+    micInputMode: MicInputMode,
+    selectedVoiceTarget: VoiceTarget,
+    sttPartialText: String,
+    onRequestMicPermission: () -> Unit,
+    onPttPress: () -> Unit,
+    onPttRelease: () -> Unit,
+    onMicToggleTap: () -> Unit,
+    onOpenSheet: () -> Unit,
+    onExitExpanded: () -> Unit
 ) {
-    val bg = if (active) activeBg else CardDark
-    val border = if (active) activeBorder else BorderDark
-    val content = if (active) activeText else TextMuted
-    Surface(
-        color = bg,
-        shape = RoundedCornerShape(50),
-        modifier = Modifier
-            .border(1.dp, border, RoundedCornerShape(50))
-            .clip(RoundedCornerShape(50))
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = content,
-                modifier = Modifier.size(11.dp)
-            )
-            Spacer(modifier = Modifier.width(3.dp))
-            Text(
-                text = label,
-                color = content,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-private fun voiceTargetAccentColor(target: VoiceTarget): Color = when (target) {
-    VoiceTarget.AUTO -> ActiveGreen
-    VoiceTarget.SKYDIVE -> AccentBlue
-    VoiceTarget.ANTIGRAVITY -> AnnotationAmber
-    VoiceTarget.GEMINI -> Color(0xFFA78BFA)
-}
-
-private fun voiceTargetIcon(target: VoiceTarget): ImageVector = when (target) {
-    VoiceTarget.AUTO -> Icons.Default.AutoAwesome
-    VoiceTarget.SKYDIVE -> Icons.Default.GraphicEq
-    VoiceTarget.ANTIGRAVITY -> Icons.Default.RocketLaunch
-    VoiceTarget.GEMINI -> Icons.Default.Stars
-}
-
-@Composable
-private fun VoiceTargetSelectorRow(
-    selectedTarget: VoiceTarget,
-    onSelect: (VoiceTarget) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Row(
+    Column(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        VoiceTarget.entries.forEach { target ->
-            val selected = target == selectedTarget
-            val accent = voiceTargetAccentColor(target)
-            val containerColor by animateColorAsState(
-                targetValue = if (selected) accent.copy(alpha = 0.22f) else CardDark,
-                label = "chip_bg_${target.wireKey}"
-            )
-            val borderColor by animateColorAsState(
-                targetValue = if (selected) accent else BorderDark,
-                label = "chip_border_${target.wireKey}"
-            )
+        if (isPttHeld && sttPartialText.isNotBlank()) {
+            Surface(
+                color = PanelDark.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(0.5.dp, SignalOrange.copy(alpha = 0.6f))
+            ) {
+                Text(
+                    text = sttPartialText,
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
 
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(50.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(containerColor)
-                    .border(
-                        width = if (selected) 1.8.dp else 1.dp,
-                        color = borderColor,
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    .clickable { onSelect(target) }
-                    .padding(horizontal = 4.dp, vertical = 4.dp)
+        Surface(
+            color = PanelDark.copy(alpha = 0.92f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(0.5.dp, BorderDark)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Icon(
-                    imageVector = voiceTargetIcon(target),
-                    contentDescription = target.label,
-                    tint = if (selected) accent else Color(0xFFD1D5DB),
-                    modifier = Modifier.size(18.dp)
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = "設定",
+                    tint = TextMuted,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable { onOpenSheet() }
                 )
-                Spacer(modifier = Modifier.height(2.dp))
+
+                BraunTactileVoiceButton(
+                    size = 48.dp,
+                    isConnected = isConnected,
+                    hasMicPermission = hasMicPermission,
+                    isPttHeld = isPttHeld,
+                    micTriggerMode = micTriggerMode,
+                    micInputMode = micInputMode,
+                    onRequestMicPermission = onRequestMicPermission,
+                    onPttPress = onPttPress,
+                    onPttRelease = onPttRelease,
+                    onMicToggleTap = onMicToggleTap
+                )
+
                 Text(
-                    text = target.label,
-                    color = if (selected) Color.White else Color(0xFFE5E7EB),
-                    fontSize = 11.5.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
+                    text = selectedVoiceTarget.label,
+                    color = TextMuted,
+                    fontSize = 11.sp
+                )
+
+                Icon(
+                    imageVector = Icons.Default.FullscreenExit,
+                    contentDescription = "拡大終了",
+                    tint = TextMuted,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable { onExitExpanded() }
                 )
             }
         }
@@ -909,477 +1296,315 @@ private fun VoiceTargetSelectorRow(
 }
 
 @Composable
-private fun QuickActionButton(
-    label: String,
-    icon: ImageVector,
-    active: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    highlighted: Boolean = false
-) {
-    val containerColor = when {
-        highlighted -> Color(0xFF451A03)
-        active -> Color(0xFF1E3A8A)
-        else -> CardDark
-    }
-    val contentColor = when {
-        highlighted -> Color(0xFFFCD34D)
-        active -> Color(0xFF93C5FD)
-        else -> TextPrimary
-    }
-
-    FilledTonalButton(
-        onClick = onClick,
-        enabled = enabled,
-        colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = containerColor,
-            contentColor = contentColor,
-            disabledContainerColor = Color(0xFF151A24),
-            disabledContentColor = TextMuted
-        ),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier.height(38.dp)
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
-        Spacer(modifier = Modifier.width(3.dp))
-        Text(label, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun PushToTalkPad(
-    isConnected: Boolean,
-    hasMicPermission: Boolean,
-    isPttHeld: Boolean,
-    micTriggerMode: MicTriggerMode,
-    selectedTarget: VoiceTarget,
-    effectiveRoute: EffectiveVoiceRoute,
-    sttPartialText: String,
-    onRequestMicPermission: () -> Unit,
-    onPressStart: () -> Unit,
-    onPressEnd: () -> Unit,
-    onToggleTap: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val view = LocalView.current
-    val currentConnected by rememberUpdatedState(isConnected)
-    val currentHasMic by rememberUpdatedState(hasMicPermission)
-    val currentTriggerMode by rememberUpdatedState(micTriggerMode)
-    val currentIsHeld by rememberUpdatedState(isPttHeld)
-    val currentRequestMic by rememberUpdatedState(onRequestMicPermission)
-    val currentPressStart by rememberUpdatedState(onPressStart)
-    val currentPressEnd by rememberUpdatedState(onPressEnd)
-    val currentToggleTap by rememberUpdatedState(onToggleTap)
-
-    DisposableEffect(Unit) {
-        onDispose {
-            if (currentTriggerMode == MicTriggerMode.HOLD && currentIsHeld) {
-                currentPressEnd()
-            }
-        }
-    }
-
-    val idleTop = when (selectedTarget) {
-        VoiceTarget.ANTIGRAVITY -> Color(0xFFB45309)
-        VoiceTarget.GEMINI -> Color(0xFF6D28D9)
-        else -> Color(0xFF1D4ED8)
-    }
-    val idleBottom = when (selectedTarget) {
-        VoiceTarget.ANTIGRAVITY -> Color(0xFF78350F)
-        VoiceTarget.GEMINI -> Color(0xFF4C1D95)
-        else -> Color(0xFF1E3A8A)
-    }
-    val idleBorder = voiceTargetAccentColor(selectedTarget).copy(alpha = 0.55f)
-
-    val bgTop by animateColorAsState(
-        targetValue = when {
-            !hasMicPermission || !isConnected -> Color(0xFF1F2937)
-            isPttHeld -> Color(0xFF059669)
-            else -> idleTop
-        },
-        label = "ptt_top"
-    )
-    val bgBottom by animateColorAsState(
-        targetValue = when {
-            !hasMicPermission || !isConnected -> Color(0xFF111827)
-            isPttHeld -> Color(0xFF047857)
-            else -> idleBottom
-        },
-        label = "ptt_bottom"
-    )
-
-    val isToggle = micTriggerMode == MicTriggerMode.TOGGLE
-
-    val routeBadgeText = when (effectiveRoute) {
-        is EffectiveVoiceRoute.SkydiveAudio -> if (effectiveRoute.willAutoOpenSkydive) {
-            "BlackHole + ⌘D 自動ミュート解除 · ${micTriggerMode.shortLabel}"
-        } else {
-            "Skydive マイクON直結 (BlackHole) · ${micTriggerMode.shortLabel}"
-        }
-
-        is EffectiveVoiceRoute.TextDictation ->
-            "音声認識 → ${effectiveRoute.displayTargetName} · ${micTriggerMode.shortLabel}"
-    }
-
-    val mainLabel = when {
-        !hasMicPermission -> "タップしてマイク権限を許可"
-        !isConnected -> "MacBookに接続すると音声入力できます"
-        isPttHeld -> if (isToggle) {
-            when (effectiveRoute) {
-                is EffectiveVoiceRoute.SkydiveAudio -> "Skydive 通話中 — タップで停止"
-                is EffectiveVoiceRoute.TextDictation -> "${effectiveRoute.displayTargetName} 認識中 — タップで送信"
-            }
-        } else {
-            when (effectiveRoute) {
-                is EffectiveVoiceRoute.SkydiveAudio -> "Skydive へ音声送信中..."
-                is EffectiveVoiceRoute.TextDictation -> "${effectiveRoute.displayTargetName} へ音声認識中..."
-            }
-        }
-        else -> if (isToggle) {
-            when (effectiveRoute) {
-                is EffectiveVoiceRoute.SkydiveAudio -> "タップして Skydive に話す (TOGGLE)"
-                is EffectiveVoiceRoute.TextDictation -> "タップして ${effectiveRoute.displayTargetName} に入力"
-            }
-        } else {
-            when (effectiveRoute) {
-                is EffectiveVoiceRoute.SkydiveAudio -> "長押しで Skydive に話す (HOLD)"
-                is EffectiveVoiceRoute.TextDictation -> "長押しで ${effectiveRoute.displayTargetName} に入力"
-            }
-        }
-    }
-
-    val subLabel = when {
-        isPttHeld && effectiveRoute is EffectiveVoiceRoute.TextDictation && sttPartialText.isNotBlank() ->
-            "「$sttPartialText」"
-        isPttHeld && isToggle ->
-            "もう一度タップするとマイクを停止・送信します"
-        isPttHeld && effectiveRoute is EffectiveVoiceRoute.TextDictation ->
-            "話し終えて指を離すとテキスト送信します"
-        isPttHeld ->
-            "指を離すと即座に停止し Skydive を自動ミュートします"
-        isToggle ->
-            "1回タップで録音開始 · 再タップで停止（連続発話対応）"
-        else ->
-            "押している間だけ入力 · 離すと自動で元に戻ります"
-    }
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
-            .border(
-                width = if (isPttHeld) 2.5.dp else 1.2.dp,
-                color = if (isPttHeld) Color(0xFF6EE7B7) else idleBorder,
-                shape = RoundedCornerShape(22.dp)
-            )
-            .pointerInput(micTriggerMode) {
-                if (micTriggerMode == MicTriggerMode.TOGGLE) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        val up = waitForUpOrCancellation()
-                        if (up != null) {
-                            if (!currentHasMic) {
-                                currentRequestMic()
-                            } else if (currentConnected) {
-                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                                currentToggleTap()
-                            }
-                        }
-                    }
-                } else {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        if (!currentHasMic) {
-                            currentRequestMic()
-                            waitForUpOrCancellation()
-                            return@awaitEachGesture
-                        }
-                        if (!currentConnected) {
-                            waitForUpOrCancellation()
-                            return@awaitEachGesture
-                        }
-
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                        currentPressStart()
-                        try {
-                            waitForUpOrCancellation()
-                        } finally {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            currentPressEnd()
-                        }
-                    }
-                }
-            }
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-        ) {
-            if (isConnected && hasMicPermission) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.28f),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text(
-                        text = routeBadgeText,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-            }
-            val pulseTransition = rememberInfiniteTransition(label = "mic_pulse")
-            val pulseAlpha by pulseTransition.animateFloat(
-                initialValue = 0.22f,
-                targetValue = 0.65f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 650),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "mic_pulse_alpha"
-            )
-            val activeCircleColor = when {
-                !isPttHeld -> Color.White.copy(alpha = 0.15f)
-                isToggle -> Color(0xFFDC2626)
-                else -> Color(0xFFEF4444)
-            }
-            val activeIcon = when {
-                !isPttHeld -> Icons.Default.Mic
-                isToggle -> Icons.Default.Stop
-                else -> Icons.Default.GraphicEq
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isPttHeld) Color.White.copy(alpha = pulseAlpha * 0.45f) else Color.Transparent
-                    )
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(activeCircleColor)
-                        .border(
-                            width = if (isPttHeld) 2.dp else 0.dp,
-                            color = if (isPttHeld) Color.White.copy(alpha = 0.92f) else Color.Transparent,
-                            shape = CircleShape
-                        )
-                ) {
-                    Icon(
-                        imageVector = activeIcon,
-                        contentDescription = if (isPttHeld) "音声入力中" else "Microphone",
-                        tint = Color.White,
-                        modifier = Modifier.size(27.dp)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = mainLabel,
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subLabel,
-                color = Color.White.copy(alpha = 0.84f),
-                fontSize = 11.5.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-@Composable
-private fun ExpandedFloatingMicHud(
-    isConnected: Boolean,
-    hasMicPermission: Boolean,
-    isPttHeld: Boolean,
-    micTriggerMode: MicTriggerMode,
-    selectedTarget: VoiceTarget,
+private fun UnifiedInstrumentSheet(
+    status: ConnectionStatus,
+    remoteHostName: String,
+    fps: Int,
+    rttMs: Long?,
+    selectedVoiceTarget: VoiceTarget,
     skydiveInputMode: SkydiveInputMode,
-    macActiveTarget: MacActiveTarget,
-    sttPartialText: String,
-    onCycleTarget: () -> Unit,
-    onToggleTriggerMode: () -> Unit,
-    onRequestMicPermission: () -> Unit,
-    onHoldStart: () -> Unit,
-    onHoldEnd: () -> Unit,
-    onToggleTap: () -> Unit,
-    modifier: Modifier = Modifier
+    micInputMode: MicInputMode,
+    micTriggerMode: MicTriggerMode,
+    voiceAutoSubmit: Boolean,
+    isSpeakerMuted: Boolean,
+    isBluetoothAudioConnected: Boolean,
+    isRemoteTouchEnabled: Boolean,
+    followMode: FollowMode,
+    streamQualityMode: StreamQualityMode,
+    onSelectTarget: (VoiceTarget) -> Unit,
+    onToggleSkydiveInputMode: () -> Unit,
+    onSelectMicInputMode: (MicInputMode) -> Unit,
+    onToggleSpeakerMute: () -> Unit,
+    onToggleMicTriggerMode: () -> Unit,
+    onToggleVoiceAutoSubmit: () -> Unit,
+    onToggleRemoteTouch: () -> Unit,
+    onCycleFollowMode: () -> Unit,
+    onCycleQualityMode: () -> Unit,
+    onOpenConnection: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    val view = LocalView.current
-    val currentConnected by rememberUpdatedState(isConnected)
-    val currentHasMic by rememberUpdatedState(hasMicPermission)
-    val currentRequestMic by rememberUpdatedState(onRequestMicPermission)
-    val currentHoldStart by rememberUpdatedState(onHoldStart)
-    val currentHoldEnd by rememberUpdatedState(onHoldEnd)
-    val currentToggleTap by rememberUpdatedState(onToggleTap)
-
-    val accent = voiceTargetAccentColor(selectedTarget)
-    val isToggle = micTriggerMode == MicTriggerMode.TOGGLE
-    val effectiveRoute = remember(selectedTarget, macActiveTarget, skydiveInputMode) {
-        VoiceTargetRouter.resolve(selectedTarget, macActiveTarget, skydiveInputMode)
-    }
-
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.58f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.BottomCenter
     ) {
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        Surface(
+            color = PanelDark,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            border = BorderStroke(0.5.dp, BorderDark),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = false) {}
         ) {
-            if (isPttHeld && sttPartialText.isNotBlank()) {
-                Surface(
-                    color = Color(0xDD064E3B),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.widthIn(max = 230.dp)
-                ) {
-                    Text(
-                        text = "「$sttPartialText」",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Surface(
-                    color = Color(0xCC0F172A),
-                    shape = RoundedCornerShape(50),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Drag handle
+                Box(
                     modifier = Modifier
-                        .border(1.dp, accent.copy(alpha = 0.75f), RoundedCornerShape(50))
-                        .clip(RoundedCornerShape(50))
-                        .clickable(onClick = onCycleTarget)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(BorderDark)
+                        .align(Alignment.CenterHorizontally)
+                )
+
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                    ) {
-                        Icon(
-                            imageVector = voiceTargetIcon(selectedTarget),
-                            contentDescription = null,
-                            tint = accent,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        val label = when (effectiveRoute) {
-                            is EffectiveVoiceRoute.SkydiveAudio -> "Skydive"
-                            is EffectiveVoiceRoute.TextDictation -> effectiveRoute.displayTargetName
-                        }
+                    Column {
                         Text(
-                            text = if (selectedTarget == VoiceTarget.AUTO) "Auto($label)" else selectedTarget.label,
-                            color = Color.White,
-                            fontSize = 10.5.sp,
+                            text = "ルーティングと操作設定",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         )
+                        val telemetry = buildString {
+                            append(remoteHostName.ifBlank { "Mac" })
+                            if (status == ConnectionStatus.CONNECTED) {
+                                append(" · ${fps}fps")
+                                rttMs?.let { append(" · ${it}ms") }
+                            }
+                        }
+                        Text(text = telemetry, color = TextFaint, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "閉じる",
+                        tint = TextMuted,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable { onDismiss() }
+                    )
+                }
+
+                // 1. Target App
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("送信先アプリ", color = TextMuted, fontSize = 11.sp)
+                        if (selectedVoiceTarget == VoiceTarget.SKYDIVE || selectedVoiceTarget == VoiceTarget.AUTO) {
+                            Text(
+                                text = "方式: ${skydiveInputMode.shortLabel}",
+                                color = SignalOrange,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.clickable { onToggleSkydiveInputMode() }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            VoiceTarget.SKYDIVE,
+                            VoiceTarget.ANTIGRAVITY,
+                            VoiceTarget.GEMINI,
+                            VoiceTarget.AUTO
+                        ).forEach { target ->
+                            SheetOptionCell(
+                                label = target.label,
+                                selected = selectedVoiceTarget == target,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectTarget(target) }
+                            )
+                        }
                     }
                 }
 
-                Surface(
-                    color = if (isToggle) Color(0xCC1E3A8A) else Color(0xCC0F172A),
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .border(1.dp, if (isToggle) AccentBlue else BorderDark, RoundedCornerShape(50))
-                        .clip(RoundedCornerShape(50))
-                        .clickable(onClick = onToggleTriggerMode)
+                // 2. Mic Input (Default: Built-in)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("マイク入力（既定: 本体）", color = TextMuted, fontSize = 11.sp)
+                        Text(
+                            text = micInputMode.description,
+                            color = TextFaint,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MicInputMode.entries.forEach { mode ->
+                            val enabled = !(mode == MicInputMode.BLUETOOTH && !isBluetoothAudioConnected)
+                            SheetOptionCell(
+                                label = mode.shortLabel,
+                                selected = micInputMode == mode,
+                                enabled = enabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectMicInputMode(mode) }
+                            )
+                        }
+                    }
+                }
+
+                // 3. Speaker Output & Mic Behavior
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = micTriggerMode.shortLabel,
-                        color = if (isToggle) Color(0xFF93C5FD) else TextPrimary,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("音声出力", color = TextMuted, fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SheetOptionCell(
+                                label = if (isBluetoothAudioConnected) "BT" else "本体",
+                                selected = !isSpeakerMuted,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (isSpeakerMuted) onToggleSpeakerMute() }
+                            )
+                            SheetOptionCell(
+                                label = "消音",
+                                selected = isSpeakerMuted,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (!isSpeakerMuted) onToggleSpeakerMute() }
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("マイク方式", color = TextMuted, fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SheetOptionCell(
+                                label = "ホールド",
+                                selected = micTriggerMode == MicTriggerMode.HOLD,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (micTriggerMode != MicTriggerMode.HOLD) onToggleMicTriggerMode() }
+                            )
+                            SheetOptionCell(
+                                label = "トグル",
+                                selected = micTriggerMode == MicTriggerMode.TOGGLE,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (micTriggerMode != MicTriggerMode.TOGGLE) onToggleMicTriggerMode() }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = BorderDark)
+
+                // 4. Screen & Secondary Controls
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SheetOptionCell(
+                        label = if (isRemoteTouchEnabled) "直接タッチ" else "ズーム優先",
+                        selected = isRemoteTouchEnabled,
+                        modifier = Modifier.weight(1f),
+                        onClick = onToggleRemoteTouch
                     )
+                    SheetOptionCell(
+                        label = "追従: ${followMode.buttonLabel}",
+                        selected = followMode != FollowMode.OFF,
+                        modifier = Modifier.weight(1f),
+                        onClick = onCycleFollowMode
+                    )
+                    SheetOptionCell(
+                        label = streamQualityMode.badgeLabel,
+                        selected = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = onCycleQualityMode
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SheetOptionCell(
+                        label = if (voiceAutoSubmit) "Enter自動送信: ON" else "Enter自動送信: OFF",
+                        selected = voiceAutoSubmit,
+                        modifier = Modifier.weight(1f),
+                        onClick = onToggleVoiceAutoSubmit
+                    )
+                    Surface(
+                        color = BgDark,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.5.dp, BorderDark),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onOpenConnection() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Link,
+                                contentDescription = "接続設定",
+                                tint = TextMuted,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text("接続設定", color = TextMuted, fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }
+    }
+}
 
-        val fabBg = when {
-            !isConnected || !hasMicPermission -> Color(0xCC374151)
-            isPttHeld -> Color(0xFFDC2626)
-            else -> accent
-        }
-        Box(
-            contentAlignment = Alignment.Center,
+@Composable
+private fun SheetOptionCell(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) SignalOrange.copy(alpha = 0.14f) else BgDark,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            width = if (selected) 1.dp else 0.5.dp,
+            color = if (selected) SignalOrange else BorderDark
+        ),
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = when {
+                !enabled -> TextFaint.copy(alpha = 0.5f)
+                selected -> TextPrimary
+                else -> TextMuted
+            },
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(fabBg)
-                .border(
-                    width = if (isPttHeld) 2.8.dp else 1.5.dp,
-                    color = if (isPttHeld) Color.White else Color.White.copy(alpha = 0.5f),
-                    shape = CircleShape
-                )
-                .pointerInput(micTriggerMode) {
-                    if (micTriggerMode == MicTriggerMode.TOGGLE) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            val up = waitForUpOrCancellation()
-                            if (up != null) {
-                                if (!currentHasMic) {
-                                    currentRequestMic()
-                                } else if (currentConnected) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                                    currentToggleTap()
-                                }
-                            }
-                        }
-                    } else {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            if (!currentHasMic) {
-                                currentRequestMic()
-                                waitForUpOrCancellation()
-                                return@awaitEachGesture
-                            }
-                            if (!currentConnected) {
-                                waitForUpOrCancellation()
-                                return@awaitEachGesture
-                            }
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_PRESS)
-                            currentHoldStart()
-                            try {
-                                waitForUpOrCancellation()
-                            } finally {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                currentHoldEnd()
-                            }
-                        }
-                    }
-                }
-        ) {
-            Icon(
-                imageVector = when {
-                    !isPttHeld -> Icons.Default.Mic
-                    isToggle -> Icons.Default.Stop
-                    else -> Icons.Default.GraphicEq
-                },
-                contentDescription = if (isPttHeld) "音声入力中" else "音声入力",
-                tint = Color.White,
-                modifier = Modifier.size(26.dp)
-            )
-        }
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 9.dp)
+        )
     }
 }
