@@ -3,6 +3,7 @@ package jp.solutus.skydiveremote.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import jp.solutus.skydiveremote.SkydiveApplication
+import jp.solutus.skydiveremote.audio.MicInputMode
 import jp.solutus.skydiveremote.network.ConnectionProfile
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DiscoveredHost
@@ -40,6 +41,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val isPttHeld: StateFlow<Boolean> = repository.isPttHeld
     val selectedVoiceTarget: StateFlow<VoiceTarget> = repository.selectedVoiceTarget
     val micTriggerMode: StateFlow<MicTriggerMode> = repository.micTriggerMode
+    val micInputMode: StateFlow<MicInputMode> = repository.micInputMode
+    val isBluetoothAudioConnected: StateFlow<Boolean> = repository.isBluetoothAudioConnected
     val skydiveInputMode: StateFlow<SkydiveInputMode> = repository.skydiveInputMode
     val voiceAutoSubmit: StateFlow<Boolean> = repository.voiceAutoSubmit
     val isViewportExpanded: StateFlow<Boolean> = repository.isViewportExpanded
@@ -64,6 +67,8 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun selectVoiceTarget(target: VoiceTarget) = repository.selectVoiceTarget(target)
     fun cycleVoiceTarget() = repository.cycleVoiceTarget()
     fun toggleMicTriggerMode() = repository.toggleMicTriggerMode()
+    fun selectMicInputMode(mode: MicInputMode) = repository.selectMicInputMode(mode)
+    fun cycleMicInputMode() = repository.cycleMicInputMode()
     fun toggleSkydiveInputMode() = repository.toggleSkydiveInputMode()
     fun toggleVoiceAutoSubmit() = repository.toggleVoiceAutoSubmit()
     fun toggleViewportExpanded() = repository.toggleViewportExpanded()

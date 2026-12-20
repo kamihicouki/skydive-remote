@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Skydive Remote"
 BUNDLE_ID="${SKYDIVE_BUNDLE_ID:-jp.solutus.skydiveremote.machost}"
-VERSION="${SKYDIVE_VERSION:-0.9.2}"
+VERSION="${SKYDIVE_VERSION:-1.0.0}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 APK_PATH="${APK_PATH:-}"
 SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:-}"
@@ -108,13 +108,18 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 PLIST
 
 echo "[3/5] Code signing..."
+LOCAL_CERT_NAME="${SKYDIVE_LOCAL_SIGN_IDENTITY:-Skydive Remote Local Dev}"
 if [[ -n "$SIGN_IDENTITY" ]]; then
   codesign --deep --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   echo "      Signed with Developer ID: $SIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq ""${LOCAL_CERT_NAME}""; then
+  codesign --deep --force --sign "$LOCAL_CERT_NAME"     --requirements "=designated => identifier "${BUNDLE_ID}" and certificate leaf[subject.CN] = "${LOCAL_CERT_NAME}""     "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+  echo "      Signed with persistent local certificate: $LOCAL_CERT_NAME (preserves macOS TCC permissions across updates)"
 else
   codesign --deep --force --sign - "$APP_DIR"
-  echo "      Ad-hoc signed (set APPLE_SIGN_IDENTITY for Developer ID signing)."
+  echo "      Ad-hoc signed (run scripts/setup-local-codesign.sh once to prevent macOS TCC permission duplication)."
 fi
 
 # Also emit standalone .app in dist/ for direct local launch

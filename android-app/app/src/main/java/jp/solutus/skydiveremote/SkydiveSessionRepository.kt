@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import jp.solutus.skydiveremote.audio.DuplexAudioEngine
+import jp.solutus.skydiveremote.audio.MicInputMode
 import jp.solutus.skydiveremote.network.BonjourDiscovery
 import jp.solutus.skydiveremote.network.ConnectionProfile
 import jp.solutus.skydiveremote.network.ConnectionProfileStore
@@ -77,6 +78,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
     val micLevel: StateFlow<Float> = audioEngine.micLevel
+    val isBluetoothAudioConnected: StateFlow<Boolean> = audioEngine.isBluetoothAudioConnected
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = bonjourDiscovery.hosts
 
     private val _savedProfiles = MutableStateFlow(profileStore.listProfiles())
@@ -103,6 +105,11 @@ class SkydiveSessionRepository(private val appContext: Context) {
         MicTriggerMode.fromPref(prefs.getString("mic_trigger_mode", null))
     )
     val micTriggerMode: StateFlow<MicTriggerMode> = _micTriggerMode.asStateFlow()
+
+    private val _micInputMode = MutableStateFlow(
+        MicInputMode.fromPref(prefs.getString("mic_input_mode", null))
+    )
+    val micInputMode: StateFlow<MicInputMode> = _micInputMode.asStateFlow()
 
     private val _skydiveInputMode = MutableStateFlow(
         SkydiveInputMode.fromPref(prefs.getString("skydive_input_mode", null))
@@ -153,6 +160,7 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     init {
         relayClient.setDesiredQualityMode(_streamQualityMode.value)
+        audioEngine.setMicInputMode(_micInputMode.value)
         audioEngine.onPttAudioFrame = { packet ->
             relayClient.sendPttAudioPacket(packet)
         }
@@ -514,6 +522,21 @@ class SkydiveSessionRepository(private val appContext: Context) {
         selectVoiceTarget(_selectedVoiceTarget.value.next())
     }
 
+    fun selectMicInputMode(mode: MicInputMode) {
+        if (_micInputMode.value == mode) return
+        if (mode == MicInputMode.MUTE && _isPttHeld.value) {
+            onPttReleased()
+        }
+        _micInputMode.value = mode
+        prefs.edit().putString("mic_input_mode", mode.prefKey).apply()
+        audioEngine.setMicInputMode(mode)
+        showActionFeedback("マイク入力: ${mode.label}（${mode.description}）")
+    }
+
+    fun cycleMicInputMode() {
+        selectMicInputMode(_micInputMode.value.next(isBluetoothAudioConnected.value))
+    }
+
     fun toggleMicTriggerMode() {
         if (_isPttHeld.value) {
             onPttReleased()
@@ -566,6 +589,10 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     fun onPttPressed() {
         if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        if (_micInputMode.value == MicInputMode.MUTE) {
+            showActionFeedback("マイクが消音中です（上部ステータスから解除）")
+            return
+        }
         if (_isPttHeld.value) return
         val route = VoiceTargetRouter.resolve(
             selected = _selectedVoiceTarget.value,
