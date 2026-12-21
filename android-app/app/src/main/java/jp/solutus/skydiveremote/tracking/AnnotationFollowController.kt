@@ -73,6 +73,21 @@ enum class FocusTarget {
     ANNOTATION
 }
 
+/**
+ * Phone viewport zoom & focus state shared with Android Auto / Car Display so the car monitor
+ * mirrors the user's zoom scale and focus region across different aspect ratios.
+ */
+data class SharedViewportState(
+    val manualScale: Float = 1f,
+    val focusNormX: Float = 0.5f,
+    val focusNormY: Float = 0.5f,
+    val phoneEffectiveScale: Float = 1f,
+    val isViewportExpanded: Boolean = false
+) {
+    val isManualZoomActive: Boolean
+        get() = manualScale >= 1.02f
+}
+
 data class ViewportCameraState(
     val drawnWidth: Float,
     val drawnHeight: Float,
@@ -112,7 +127,8 @@ object ViewportTransformCalculator {
         nowMs: Long,
         manualScale: Float = 1f,
         manualOffsetX: Float = 0f,
-        manualOffsetY: Float = 0f
+        manualOffsetY: Float = 0f,
+        minCursorFollowScale: Float = MIN_SCALE
     ): ViewportCameraState {
         val cW = containerWidth.coerceAtLeast(1f)
         val cH = containerHeight.coerceAtLeast(1f)
@@ -158,7 +174,8 @@ object ViewportTransformCalculator {
                     minOf(desiredScale, maxFitW, maxFitH).coerceIn(MIN_SCALE, MAX_AUTO_SCALE)
                 }
 
-                FocusTarget.CURSOR -> heightFitScale
+                FocusTarget.CURSOR -> maxOf(heightFitScale, minCursorFollowScale)
+                    .coerceIn(MIN_SCALE, MAX_AUTO_SCALE)
 
                 FocusTarget.NONE -> MIN_SCALE
             }
@@ -265,5 +282,54 @@ object ViewportTransformCalculator {
         val offsetY = if (scaledH <= cH) 0f else ((0.5f - ny) * scaledH).coerceIn(-maxPanY, maxPanY)
 
         return Triple(nextScale, offsetX, offsetY)
+    }
+
+    /**
+     * Converts pixel translation offsets on one viewport (e.g. portrait Pixel 8) into normalized
+     * Mac-display focus coordinates `(0..1, 0..1)` so a differently-shaped display (e.g. landscape
+     * Android Auto head unit) can center on the same Mac content region.
+     */
+    fun offsetsToNormalizedFocus(
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float,
+        drawnWidth: Float,
+        drawnHeight: Float
+    ): Pair<Float, Float> {
+        val scaledW = (drawnWidth * scale).coerceAtLeast(1f)
+        val scaledH = (drawnHeight * scale).coerceAtLeast(1f)
+        val normX = (0.5f - (offsetX / scaledW)).coerceIn(0f, 1f)
+        val normY = (0.5f - (offsetY / scaledH)).coerceIn(0f, 1f)
+        return normX to normY
+    }
+
+    /**
+     * Converts normalized Mac-display focus coordinates `(focusNormX, focusNormY)` and a target
+     * zoom scale into clamped pixel translation offsets for a given destination viewport.
+     */
+    fun normalizedFocusToOffsets(
+        scale: Float,
+        focusNormX: Float,
+        focusNormY: Float,
+        containerWidth: Float,
+        containerHeight: Float,
+        bitmapWidth: Float,
+        bitmapHeight: Float
+    ): Pair<Float, Float> {
+        val cW = containerWidth.coerceAtLeast(1f)
+        val cH = containerHeight.coerceAtLeast(1f)
+        val bW = bitmapWidth.coerceAtLeast(1f)
+        val bH = bitmapHeight.coerceAtLeast(1f)
+        val fitScale = minOf(cW / bW, cH / bH)
+        val drawnW = (bW * fitScale).coerceAtLeast(1f)
+        val drawnH = (bH * fitScale).coerceAtLeast(1f)
+        val clampedScale = scale.coerceIn(MIN_SCALE, MAX_MANUAL_SCALE)
+        val scaledW = drawnW * clampedScale
+        val scaledH = drawnH * clampedScale
+        val maxPanX = ((scaledW - cW) / 2f).coerceAtLeast(0f)
+        val maxPanY = ((scaledH - cH) / 2f).coerceAtLeast(0f)
+        val ox = ((0.5f - focusNormX.coerceIn(0f, 1f)) * scaledW).coerceIn(-maxPanX, maxPanX)
+        val oy = if (scaledH <= cH) 0f else ((0.5f - focusNormY.coerceIn(0f, 1f)) * scaledH).coerceIn(-maxPanY, maxPanY)
+        return ox to oy
     }
 }

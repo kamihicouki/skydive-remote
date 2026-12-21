@@ -98,8 +98,8 @@ class VoiceTargetRoutingTest {
     }
 
     @Test
-    fun explicitGeminiAlwaysRoutesToTextDictationWithGeminiTarget() {
-        val macState = MacActiveTarget(
+    fun explicitGeminiAndAutoWebGeminiRouteToLiveBlackHoleAudio() {
+        val skydiveMacState = MacActiveTarget(
             resolved = "skydive",
             route = "skydive_audio",
             appName = "Skydive",
@@ -108,14 +108,33 @@ class VoiceTargetRoutingTest {
             skydiveOverlayState = "active_composer",
             skydiveMicState = "unmuted"
         )
-        val route = VoiceTargetRouter.resolve(
+        val explicitRoute = VoiceTargetRouter.resolve(
             selected = VoiceTarget.GEMINI,
-            macTarget = macState,
+            macTarget = skydiveMacState,
             skydiveInputMode = SkydiveInputMode.LIVE_VOICE
         )
-        assertTrue(route is EffectiveVoiceRoute.TextDictation)
-        val textRoute = route as EffectiveVoiceRoute.TextDictation
-        assertEquals("gemini", textRoute.wireTarget)
-        assertEquals("Gemini", textRoute.displayTargetName)
+        assertTrue(explicitRoute is EffectiveVoiceRoute.SkydiveAudio)
+        val explicitAudio = explicitRoute as EffectiveVoiceRoute.SkydiveAudio
+        assertEquals("gemini", explicitAudio.wireTarget)
+        assertFalse(explicitAudio.willAutoOpenSkydive)
+
+        val geminiBrowserState = MacActiveTarget(
+            resolved = "gemini",
+            route = "gemini_audio",
+            appName = "Google Chrome",
+            windowTitle = "Google Gemini - Google Chrome",
+            hasTextInput = true,
+            skydiveVisible = false
+        )
+        val autoRoute = VoiceTargetRouter.resolve(
+            selected = VoiceTarget.AUTO,
+            macTarget = geminiBrowserState,
+            skydiveInputMode = SkydiveInputMode.LIVE_VOICE
+        )
+        assertTrue(autoRoute is EffectiveVoiceRoute.SkydiveAudio)
+        val autoAudio = autoRoute as EffectiveVoiceRoute.SkydiveAudio
+        assertEquals("auto", autoAudio.wireTarget)
+        assertFalse(autoAudio.willAutoOpenSkydive)
+        assertFalse(VoiceTargetRouter.isTargetingSkydive(VoiceTarget.AUTO, geminiBrowserState))
     }
 }

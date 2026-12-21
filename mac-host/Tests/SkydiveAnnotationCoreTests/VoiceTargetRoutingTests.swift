@@ -78,17 +78,42 @@ final class VoiceTargetRoutingTests: XCTestCase {
         XCTAssertTrue(result.hasTextInput)
     }
 
-    func testClassifiesChromeGeminiTabAsGemini() {
-        let snapshot = FrontmostAppSnapshot(
+    func testClassifiesChromeGeminiTabAsGeminiAudioByTitleOrURL() {
+        let titleSnapshot = FrontmostAppSnapshot(
             appName: "Google Chrome",
             bundleIdentifier: "com.google.Chrome",
             windowTitle: "Google Gemini - Google Chrome",
             hasFocusedTextInput: true,
             skydiveWindowVisible: false
         )
-        let result = VoiceTargetClassifier.classify(snapshot: snapshot)
-        XCTAssertEqual(result.resolvedTarget, "gemini")
-        XCTAssertEqual(result.route, .textInjection)
+        let titleResult = VoiceTargetClassifier.classify(snapshot: titleSnapshot)
+        XCTAssertEqual(titleResult.resolvedTarget, "gemini")
+        XCTAssertEqual(titleResult.route, .geminiAudio)
+
+        let urlSnapshot = FrontmostAppSnapshot(
+            appName: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            windowTitle: "Pixel 8 音声設定の確認 - Google Chrome",
+            hasFocusedTextInput: false,
+            skydiveWindowVisible: false,
+            browserURL: "https://gemini.google.com/app/123456"
+        )
+        let urlResult = VoiceTargetClassifier.classify(snapshot: urlSnapshot)
+        XCTAssertEqual(urlResult.resolvedTarget, "gemini")
+        XCTAssertEqual(urlResult.route, .geminiAudio)
+    }
+
+    func testGeminiAccessibilityParserClassifiesMicAndSendButtons() {
+        XCTAssertEqual(GeminiAccessibilityParser.classifyMicButton(labels: ["マイクを使用"]), .idle)
+        XCTAssertEqual(GeminiAccessibilityParser.classifyMicButton(labels: ["Use microphone"]), .idle)
+        XCTAssertEqual(GeminiAccessibilityParser.classifyMicButton(labels: ["マイクを停止"]), .listening)
+        XCTAssertEqual(GeminiAccessibilityParser.classifyMicButton(labels: ["Stop listening"]), .listening)
+        XCTAssertNil(GeminiAccessibilityParser.classifyMicButton(labels: ["Gemini Live と話す"]))
+        XCTAssertNil(GeminiAccessibilityParser.classifyMicButton(labels: ["Talk Live"]))
+        XCTAssertNil(GeminiAccessibilityParser.classifyMicButton(labels: ["Unmute microphone · ⌘D"]))
+        XCTAssertTrue(GeminiAccessibilityParser.isSendButton(labels: ["プロンプトを送信"]))
+        XCTAssertTrue(GeminiAccessibilityParser.isSendButton(labels: ["Send message"]))
+        XCTAssertFalse(GeminiAccessibilityParser.isSendButton(labels: ["回答を停止"]))
     }
 
     func testClassifiesGenericAppWithFocusedTextFieldAsText() {

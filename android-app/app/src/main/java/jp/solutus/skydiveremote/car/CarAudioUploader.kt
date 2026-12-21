@@ -8,7 +8,11 @@ import androidx.car.app.annotations.ExperimentalCarApi
 import androidx.car.app.media.CarAudioRecord
 import androidx.core.content.ContextCompat
 import jp.solutus.skydiveremote.SkydiveSessionRepository
+import jp.solutus.skydiveremote.audio.MicInputMode
 import jp.solutus.skydiveremote.audio.Pcm16kTo24kResampler
+import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
+import jp.solutus.skydiveremote.voice.MicTriggerMode
+import jp.solutus.skydiveremote.voice.VoiceTargetRouter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,10 +24,15 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Captures vehicle microphone audio via AndroidX Car App Library [CarAudioRecord]
- * (16 kHz mono s16le from AARE / Android Auto), resamples to 24 kHz mono s16le, streams
- * `[0x03]` packets to the MacBook host, and runs [CarVoiceActivityDetector] to automatically
- * stop transmission after trailing silence or max duration for safe hands-free driving.
+ * Unified car-side voice controller synced with Pixel 8's settings in [SkydiveSessionRepository]:
+ * - Respects [MicInputMode] (`MUTE` blocks; `BUILTIN` uses Pixel 8's built-in mic directly;
+ *   `AUTO`/`BLUETOOTH` prefers [CarAudioRecord] with fallback to Pixel 8 mic).
+ * - Respects [VoiceTargetRouter] (`Auto` / `Skydive` / `Gemini` / `Antigravity`):
+ *   - Live audio targets (Skydive live voice, Web Gemini BlackHole) stream `[0x03]` packets with `target`.
+ *   - Text dictation targets (Antigravity, generic focused text fields) delegate to Pixel 8's STT pipeline.
+ * - Respects [MicTriggerMode]:
+ *   - `TOGGLE`: manual tap-to-start / tap-to-stop (disables VAD auto-stop so thinking pauses do not cut off).
+ *   - `HOLD`: auto-stops on trailing silence via [CarVoiceActivityDetector] (or tap again to stop early).
  */
 class CarAudioUploader(
     private val carContext: CarContext,
@@ -39,6 +48,7 @@ class CarAudioUploader(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = AtomicBoolean(false)
     private val usingFallbackMic = AtomicBoolean(false)
+    private val usingPhoneDictation = AtomicBoolean(false)
     private val resampler = Pcm16kTo24kResampler()
     private val vad = CarVoiceActivityDetector()
 
@@ -47,10 +57,10 @@ class CarAudioUploader(
     private var readJob: Job? = null
 
     val isActive: Boolean
-        get() = active.get()
+        get() = active.get() || repository.isPttHeld.value
 
     fun toggle(): Boolean {
-        return if (active.get()) {
+        return if (isActive) {
             stop()
             false
         } else {
@@ -60,7 +70,7 @@ class CarAudioUploader(
 
     @androidx.annotation.OptIn(ExperimentalCarApi::class)
     fun start(): Boolean {
-        if (active.get()) return true
+        if (isActive) return true
 
         if (ContextCompat.checkSelfPermission(
                 carContext,
@@ -71,38 +81,93 @@ class CarAudioUploader(
             return false
         }
 
+        if (repository.micInputMode.value == MicInputMode.MUTE) {
+            onStateChanged(false, "Pixel側でマイク消音に設定されています")
+            return false
+        }
+
         repository.connectIfNeeded()
+
+        val route = VoiceTargetRouter.resolve(
+            selected = repository.selectedVoiceTarget.value,
+            macTarget = repository.macActiveTarget.value,
+            skydiveInputMode = repository.skydiveInputMode.value
+        )
+        val triggerMode = repository.micTriggerMode.value
+        val useVadAutoStop = (triggerMode == MicTriggerMode.HOLD)
+
+        // Text dictation targets (e.g. Antigravity or generic focused text field) delegate to Pixel 8 STT pipeline
+        if (route is EffectiveVoiceRoute.TextDictation) {
+            usingPhoneDictation.set(true)
+            active.set(true)
+            repository.onPttPressed()
+            onStateChanged(
+                true,
+                "${route.displayTargetName} 音声認識中 (${triggerMode.shortLabel})"
+            )
+            readJob = scope.launch {
+                try {
+                    while (isActive && active.get()) {
+                        delay(120L)
+                        if (!repository.isPttHeld.value) {
+                            break
+                        }
+                    }
+                } finally {
+                    stopInternal(notify = true, statusText = null)
+                }
+            }
+            return true
+        }
+
+        val liveRoute = route as EffectiveVoiceRoute.SkydiveAudio
+        val wireTarget = liveRoute.wireTarget
+        val autoSubmit = repository.voiceAutoSubmit.value
+        val preferPixelBuiltInMic = (repository.micInputMode.value == MicInputMode.BUILTIN)
+
         vad.reset(System.currentTimeMillis())
 
-        val record = try {
-            CarAudioRecord.create(carContext).also { it.startRecording() }
-        } catch (e: Exception) {
-            Log.w(TAG, "CarAudioRecord unavailable, falling back to local AudioRecord: ${e.message}")
+        val record = if (preferPixelBuiltInMic) {
             null
+        } else {
+            try {
+                CarAudioRecord.create(carContext).also { it.startRecording() }
+            } catch (e: Exception) {
+                Log.w(TAG, "CarAudioRecord unavailable, falling back to Pixel mic: ${e.message}")
+                null
+            }
         }
 
         if (record == null) {
             usingFallbackMic.set(true)
             active.set(true)
-            repository.setFallbackPhoneMicStreaming(true)
-            onStateChanged(true, "マイク送信中 (自動停止VAD有効)")
+            repository.setFallbackPhoneMicStreaming(
+                active = true,
+                target = wireTarget,
+                autoSubmit = autoSubmit
+            )
+            val micSourceLabel = if (preferPixelBuiltInMic) "Pixel内蔵マイク" else "Pixelマイク"
+            val modeSuffix = if (useVadAutoStop) "自動停止VAD" else "トグル手動停止"
+            onStateChanged(true, "$micSourceLabel 送信中 ($modeSuffix)")
 
-            readJob = scope.launch {
-                var stopMessage: String? = null
-                try {
-                    while (isActive && active.get()) {
-                        delay(40L)
-                        val eval = vad.onAudioFrame(
-                            level = repository.micLevel.value,
-                            nowMs = System.currentTimeMillis()
-                        )
-                        if (eval.shouldStop) {
-                            stopMessage = stopReasonLabel(eval.stopReason)
-                            break
+            if (useVadAutoStop) {
+                readJob = scope.launch {
+                    var stopMessage: String? = null
+                    try {
+                        while (isActive && active.get()) {
+                            delay(40L)
+                            val eval = vad.onAudioFrame(
+                                level = repository.micLevel.value,
+                                nowMs = System.currentTimeMillis()
+                            )
+                            if (eval.shouldStop) {
+                                stopMessage = stopReasonLabel(eval.stopReason)
+                                break
+                            }
                         }
+                    } finally {
+                        stopInternal(notify = true, statusText = stopMessage)
                     }
-                } finally {
-                    stopInternal(notify = true, statusText = stopMessage)
                 }
             }
             return true
@@ -112,8 +177,13 @@ class CarAudioUploader(
         carAudioRecord = record
         resampler.reset()
         active.set(true)
-        repository.setCarMicStreamingState(true)
-        onStateChanged(true, "車載マイク送信中 (話し終えると自動停止)")
+        repository.setCarMicStreamingState(
+            active = true,
+            target = wireTarget,
+            autoSubmit = autoSubmit
+        )
+        val modeSuffix = if (useVadAutoStop) "話し終えると自動停止" else "再タップで停止"
+        onStateChanged(true, "車載マイク送信中 ($modeSuffix)")
 
         readJob = scope.launch {
             val buf = ByteArray(CHUNK_BYTES_16K)
@@ -133,10 +203,12 @@ class CarAudioUploader(
                     if (packet.size > 1) {
                         repository.sendCarAudioPacket(packet, level)
                     }
-                    val eval = vad.onAudioFrame(level = level, nowMs = System.currentTimeMillis())
-                    if (eval.shouldStop) {
-                        stopMessage = stopReasonLabel(eval.stopReason)
-                        break
+                    if (useVadAutoStop) {
+                        val eval = vad.onAudioFrame(level = level, nowMs = System.currentTimeMillis())
+                        if (eval.shouldStop) {
+                            stopMessage = stopReasonLabel(eval.stopReason)
+                            break
+                        }
                     }
                 }
             } finally {
@@ -154,6 +226,11 @@ class CarAudioUploader(
     }
 
     fun stop() {
+        if (!active.get() && repository.isPttHeld.value) {
+            repository.onPttReleased()
+            onStateChanged(false, null)
+            return
+        }
         stopInternal(notify = true, statusText = null)
     }
 
@@ -172,7 +249,11 @@ class CarAudioUploader(
             runCatching { rec.stopRecording() }
         }
 
-        if (usingFallbackMic.getAndSet(false)) {
+        if (usingPhoneDictation.getAndSet(false)) {
+            if (repository.isPttHeld.value) {
+                repository.onPttReleased()
+            }
+        } else if (usingFallbackMic.getAndSet(false)) {
             repository.setFallbackPhoneMicStreaming(false)
         } else if (wasActive) {
             repository.setCarMicStreamingState(false)

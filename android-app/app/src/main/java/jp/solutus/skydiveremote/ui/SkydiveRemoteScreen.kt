@@ -241,6 +241,7 @@ fun SkydiveRemoteScreen(
                         isViewportExpanded = isViewportExpanded,
                         onToggleViewportExpanded = viewModel::toggleViewportExpanded,
                         onZoomDetailChanged = viewModel::setZoomDetailWanted,
+                        onViewportStateChanged = viewModel::updatePhoneViewportState,
                         onRemoteClick = viewModel::sendRemoteClick,
                         onRemoteScroll = viewModel::sendRemoteScroll
                     )
@@ -313,6 +314,7 @@ fun SkydiveRemoteScreen(
                     isViewportExpanded = isViewportExpanded,
                     onToggleViewportExpanded = viewModel::toggleViewportExpanded,
                     onZoomDetailChanged = viewModel::setZoomDetailWanted,
+                        onViewportStateChanged = viewModel::updatePhoneViewportState,
                     onRemoteClick = viewModel::sendRemoteClick,
                     onRemoteScroll = viewModel::sendRemoteScroll
                 )
@@ -607,6 +609,7 @@ private fun ViewportFrame(
     isViewportExpanded: Boolean,
     onToggleViewportExpanded: () -> Unit,
     onZoomDetailChanged: (Boolean) -> Unit,
+    onViewportStateChanged: (manualScale: Float, focusNormX: Float, focusNormY: Float, phoneEffectiveScale: Float) -> Unit = { _, _, _, _ -> },
     onRemoteClick: (normX: Float, normY: Float, rightButton: Boolean, clicks: Int) -> Unit,
     onRemoteScroll: (dx: Int, dy: Int, normX: Float?, normY: Float?) -> Unit
 ) {
@@ -630,6 +633,7 @@ private fun ViewportFrame(
             isViewportExpanded = isViewportExpanded,
             onToggleViewportExpanded = onToggleViewportExpanded,
             onZoomDetailChanged = onZoomDetailChanged,
+            onViewportStateChanged = onViewportStateChanged,
             onRemoteClick = onRemoteClick,
             onRemoteScroll = onRemoteScroll
         )

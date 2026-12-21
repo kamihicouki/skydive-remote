@@ -98,6 +98,29 @@ class SkydiveCarScreen(
                 invalidate()
             }
         }
+        scope.launch {
+            repository.isPttHeld.collectLatest {
+                surfaceRenderer.renderFrame()
+                invalidate()
+            }
+        }
+        scope.launch {
+            repository.selectedVoiceTarget.collectLatest {
+                surfaceRenderer.renderFrame()
+                invalidate()
+            }
+        }
+        scope.launch {
+            repository.micTriggerMode.collectLatest {
+                surfaceRenderer.renderFrame()
+                invalidate()
+            }
+        }
+        scope.launch {
+            repository.macActiveTarget.collectLatest {
+                surfaceRenderer.renderFrame()
+            }
+        }
     }
 
     fun onVoiceButtonPressed() {

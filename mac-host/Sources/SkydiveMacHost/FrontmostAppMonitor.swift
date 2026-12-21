@@ -79,7 +79,8 @@ final class FrontmostAppMonitor {
         let bundleId = frontApp?.bundleIdentifier ?? ""
         let pid = frontApp?.processIdentifier ?? 0
 
-        let axInfo = readAccessibilityFocus(frontPid: pid)
+        let isBrowser = VoiceTargetClassifier.isBrowserApp(appName: appName, bundleIdentifier: bundleId)
+        let axInfo = readAccessibilityFocus(frontPid: pid, inspectBrowserURL: isBrowser)
         let skydiveState = skydiveController.inspectLiveState()
 
         return FrontmostAppSnapshot(
@@ -89,7 +90,8 @@ final class FrontmostAppMonitor {
             hasFocusedTextInput: axInfo.hasTextInput,
             skydiveWindowVisible: skydiveState.overlayState.isVisible,
             skydiveOverlayState: skydiveState.overlayState,
-            skydiveMicState: skydiveState.micState
+            skydiveMicState: skydiveState.micState,
+            browserURL: axInfo.browserURL
         )
     }
 
@@ -182,9 +184,12 @@ final class FrontmostAppMonitor {
         }
     }
 
-    private func readAccessibilityFocus(frontPid: pid_t) -> (windowTitle: String, hasTextInput: Bool) {
+    private func readAccessibilityFocus(
+        frontPid: pid_t,
+        inspectBrowserURL: Bool
+    ) -> (windowTitle: String, hasTextInput: Bool, browserURL: String) {
         guard AXIsProcessTrusted() else {
-            return ("", false)
+            return ("", false, "")
         }
 
         let systemWide = AXUIElementCreateSystemWide()
@@ -206,6 +211,7 @@ final class FrontmostAppMonitor {
         }
 
         var windowTitle = ""
+        var browserURL = ""
         if frontPid > 0 {
             let appElement = AXUIElementCreateApplication(frontPid)
             AXUIElementSetMessagingTimeout(appElement, 0.10)
@@ -224,9 +230,60 @@ final class FrontmostAppMonitor {
                 ) == .success, let title = titleRef as? String {
                     windowTitle = title
                 }
+                if inspectBrowserURL && !windowTitle.lowercased().contains("gemini") {
+                    browserURL = readBrowserURLFromWindow(winElement)
+                }
             }
         }
 
-        return (windowTitle, hasTextInput)
+        return (windowTitle, hasTextInput, browserURL)
+    }
+
+    /// Lightweight BFS over browser chrome/web area to read the active tab URL (e.g. `gemini.google.com`)
+    /// so Web Gemini is detected even when the tab title changes to a conversation name.
+    private func readBrowserURLFromWindow(_ windowElement: AXUIElement) -> String {
+        var queue: [(AXUIElement, Int)] = [(windowElement, 0)]
+        var visited = 0
+        let maxVisited = 120
+        let maxDepth = 9
+
+        while !queue.isEmpty && visited < maxVisited {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+
+            var urlRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, "AXURL" as CFString, &urlRef) == .success,
+               let urlObj = urlRef {
+                if let url = urlObj as? URL, !url.absoluteString.isEmpty {
+                    return url.absoluteString
+                }
+                if let str = urlObj as? String, !str.isEmpty {
+                    return str
+                }
+            }
+
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success,
+               let role = roleRef as? String,
+               role == "AXTextField" {
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+                   let str = valRef as? String,
+                   str.lowercased().contains("gemini.google.com") {
+                    return str
+                }
+            }
+
+            if depth < maxDepth {
+                var kidsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                   let kids = kidsRef as? [AXUIElement] {
+                    for kid in kids {
+                        queue.append((kid, depth + 1))
+                    }
+                }
+            }
+        }
+        return ""
     }
 }

@@ -74,6 +74,12 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     fun toggleViewportExpanded() = repository.toggleViewportExpanded()
     fun setViewportExpanded(expanded: Boolean) = repository.setViewportExpanded(expanded)
     fun setZoomDetailWanted(wanted: Boolean) = repository.setZoomDetailWanted(wanted)
+    fun updatePhoneViewportState(
+        manualScale: Float,
+        focusNormX: Float,
+        focusNormY: Float,
+        phoneEffectiveScale: Float
+    ) = repository.updatePhoneViewportState(manualScale, focusNormX, focusNormY, phoneEffectiveScale)
     fun onMicToggleTapped() = repository.onMicToggleTapped()
     fun onPttPressed() = repository.onPttPressed()
     fun onPttReleased() = repository.onPttReleased()

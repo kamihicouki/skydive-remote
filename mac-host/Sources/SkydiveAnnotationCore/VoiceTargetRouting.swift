@@ -33,6 +33,7 @@ public enum VoiceTargetMode: String, CaseIterable, Equatable {
 /// Effective input transport route on macOS.
 public enum ResolvedVoiceRoute: String, Equatable {
     case skydiveAudio = "skydive_audio"
+    case geminiAudio = "gemini_audio"
     case textInjection = "text_injection"
 }
 
@@ -58,6 +59,13 @@ public enum SkydiveMicState: String, Equatable, Sendable {
     case unknown = "unknown"
 }
 
+/// Observed microphone listening state of Web Gemini (`gemini.google.com`).
+public enum GeminiMicState: String, Equatable, Sendable {
+    case idle = "idle"
+    case listening = "listening"
+    case unknown = "unknown"
+}
+
 /// Snapshot of the current macOS frontmost application, focused window title,
 /// Accessibility text-input focus, and OpenAI Skydive overlay & microphone states.
 public struct FrontmostAppSnapshot: Equatable {
@@ -68,6 +76,7 @@ public struct FrontmostAppSnapshot: Equatable {
     public let skydiveWindowVisible: Bool
     public let skydiveOverlayState: SkydiveOverlayState
     public let skydiveMicState: SkydiveMicState
+    public let browserURL: String
 
     public init(
         appName: String,
@@ -76,7 +85,8 @@ public struct FrontmostAppSnapshot: Equatable {
         hasFocusedTextInput: Bool,
         skydiveWindowVisible: Bool,
         skydiveOverlayState: SkydiveOverlayState? = nil,
-        skydiveMicState: SkydiveMicState = .unknown
+        skydiveMicState: SkydiveMicState = .unknown,
+        browserURL: String = ""
     ) {
         self.appName = appName
         self.bundleIdentifier = bundleIdentifier
@@ -86,6 +96,7 @@ public struct FrontmostAppSnapshot: Equatable {
         self.skydiveOverlayState = resolvedOverlay
         self.skydiveWindowVisible = skydiveWindowVisible || resolvedOverlay.isVisible
         self.skydiveMicState = skydiveMicState
+        self.browserURL = browserURL
     }
 }
 
@@ -269,6 +280,86 @@ public enum SkydiveLauncherGeometry {
     }
 }
 
+/// Pure, unit-testable parser for Web Gemini (`gemini.google.com`) Accessibility buttons.
+public enum GeminiAccessibilityParser {
+    /// Classifies a browser AX button as Web Gemini's prompt microphone button (`.idle` or `.listening`).
+    /// Explicitly excludes Gemini Live / camera / screen-share / file-upload buttons.
+    public static func classifyMicButton(labels: [String]) -> GeminiMicState? {
+        let normalized = labels
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return nil }
+
+        let joined = normalized.joined(separator: " | ")
+
+        // Exclude non-dictation controls (Gemini Live conversation mode, media/camera/file buttons, Skydive)
+        if joined.contains("gemini live") ||
+            joined.contains("live mode") ||
+            joined.contains("talk live") ||
+            joined.contains("ライブ") ||
+            joined.contains("カメラ") ||
+            joined.contains("camera") ||
+            joined.contains("screen") ||
+            joined.contains("画面") ||
+            joined.contains("upload") ||
+            joined.contains("アップロード") ||
+            joined.contains("skydive") ||
+            joined.contains("⌘d") {
+            return nil
+        }
+
+        // 1. Active listening / stop dictation state (check BEFORE generic mic keywords)
+        if joined.contains("stop listening") ||
+            joined.contains("stop microphone") ||
+            joined.contains("stop mic") ||
+            joined.contains("stop voice") ||
+            joined.contains("stop recording") ||
+            joined.contains("stop dictat") ||
+            joined.contains("マイクを停止") ||
+            joined.contains("マイクの停止") ||
+            joined.contains("音声入力を停止") ||
+            joined.contains("音声入力の停止") ||
+            joined.contains("録音を停止") ||
+            joined.contains("録音停止") ||
+            joined.contains("聞き取りを停止") ||
+            normalized.contains(where: { $0 == "listening" || $0 == "聞き取り中" }) {
+            return .listening
+        }
+
+        // 2. Idle microphone trigger button
+        if joined.contains("use microphone") ||
+            joined.contains("microphone") ||
+            joined.contains("voice input") ||
+            joined.contains("start voice") ||
+            joined.contains("dictate") ||
+            joined.contains("マイクを使用") ||
+            joined.contains("音声入力") ||
+            joined.contains("音声で入力") ||
+            normalized.contains(where: { $0 == "マイク" || $0 == "mic" || $0 == "voice" }) {
+            return .idle
+        }
+
+        return nil
+    }
+
+    /// Matches Web Gemini's submit / send prompt button.
+    public static func isSendButton(labels: [String]) -> Bool {
+        let normalized = labels
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return false }
+        let joined = normalized.joined(separator: " | ")
+        if joined.contains("stop") || joined.contains("停止") || joined.contains("cancel") {
+            return false
+        }
+        return joined.contains("send message") ||
+            joined.contains("send prompt") ||
+            joined.contains("プロンプトを送信") ||
+            joined.contains("メッセージを送信") ||
+            normalized.contains(where: { $0 == "send" || $0 == "送信" || $0 == "submit" })
+    }
+}
+
 /// Pure, unit-testable classifier for determining the active macOS voice input target
 /// and whether Skydive needs to be summoned or unmuted on PTT start.
 public enum VoiceTargetClassifier {
@@ -385,6 +476,31 @@ public enum VoiceTargetClassifier {
         return false
     }
 
+    public static func isBrowserApp(
+        appName: String,
+        bundleIdentifier: String?
+    ) -> Bool {
+        let appLower = appName.lowercased()
+        let bundleLower = bundleIdentifier?.lowercased() ?? ""
+        return browserBundleHints.contains(where: { bundleLower.contains($0) }) ||
+            appLower.contains("chrome") ||
+            appLower.contains("safari") ||
+            appLower.contains("arc") ||
+            appLower.contains("brave") ||
+            appLower.contains("edge")
+    }
+
+    public static func isBrowserOrGeminiApp(
+        appName: String,
+        bundleIdentifier: String?
+    ) -> Bool {
+        let appLower = appName.lowercased()
+        let bundleLower = bundleIdentifier?.lowercased() ?? ""
+        return appLower.contains("gemini") ||
+            bundleLower.contains("gemini") ||
+            isBrowserApp(appName: appName, bundleIdentifier: bundleIdentifier)
+    }
+
     public static func isAntigravityApp(
         appName: String,
         bundleIdentifier: String?,
@@ -440,18 +556,15 @@ public enum VoiceTargetClassifier {
             )
         }
 
-        // 3. Gemini (web app in browser or dedicated Gemini desktop/PWA)
-        let isBrowser = browserBundleHints.contains(where: { bundleLower.contains($0) }) ||
-            appLower.contains("chrome") ||
-            appLower.contains("safari") ||
-            appLower.contains("arc") ||
-            appLower.contains("brave")
+        // 3. Gemini (web app in browser or dedicated Gemini desktop/PWA) -> direct mic button click + BlackHole audio
+        let urlLower = snapshot.browserURL.lowercased()
+        let isBrowser = isBrowserApp(appName: snapshot.appName, bundleIdentifier: snapshot.bundleIdentifier)
         if appLower.contains("gemini") ||
             bundleLower.contains("gemini") ||
-            (isBrowser && titleLower.contains("gemini")) {
+            (isBrowser && (titleLower.contains("gemini") || urlLower.contains("gemini.google.com"))) {
             return ActiveTargetClassification(
                 resolvedTarget: "gemini",
-                route: .textInjection,
+                route: .geminiAudio,
                 appName: snapshot.appName.isEmpty ? "Gemini" : snapshot.appName,
                 bundleIdentifier: snapshot.bundleIdentifier,
                 windowTitle: snapshot.windowTitle,

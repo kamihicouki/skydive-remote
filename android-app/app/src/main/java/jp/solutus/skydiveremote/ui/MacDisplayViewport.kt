@@ -81,6 +81,7 @@ internal fun MacDisplayViewport(
     isViewportExpanded: Boolean,
     onToggleViewportExpanded: () -> Unit,
     onZoomDetailChanged: (Boolean) -> Unit,
+    onViewportStateChanged: (manualScale: Float, focusNormX: Float, focusNormY: Float, phoneEffectiveScale: Float) -> Unit = { _, _, _, _ -> },
     onRemoteClick: (normX: Float, normY: Float, rightButton: Boolean, clicks: Int) -> Unit,
     onRemoteScroll: (dx: Int, dy: Int, normX: Float?, normY: Float?) -> Unit
 ) {
@@ -130,6 +131,22 @@ internal fun MacDisplayViewport(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "offset_y"
     )
+
+    // Mirror phone zoom & normalized focus region to Android Auto / Car Display
+    LaunchedEffect(manualScale, manualOffset, camera.targetScale, drawnW, drawnH, isViewportExpanded) {
+        val (normX, normY) = if (manualScale >= 1.02f) {
+            ViewportTransformCalculator.offsetsToNormalizedFocus(
+                scale = manualScale,
+                offsetX = manualOffset.x,
+                offsetY = manualOffset.y,
+                drawnWidth = drawnW,
+                drawnHeight = drawnH
+            )
+        } else {
+            0.5f to 0.5f
+        }
+        onViewportStateChanged(manualScale, normX, normY, camera.targetScale)
+    }
 
     // Request 1920px high-detail capture from Mac Host whenever enlarged
     val wantsHighDetail = isConnected && (isViewportExpanded || manualScale >= 1.65f)
