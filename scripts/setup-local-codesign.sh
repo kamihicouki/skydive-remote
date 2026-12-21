@@ -31,14 +31,19 @@ keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,codeSigning
 EOF
 
+OPENSSL_BIN="/usr/bin/openssl"
+if [[ ! -x "$OPENSSL_BIN" ]]; then
+  OPENSSL_BIN="openssl"
+fi
+
 echo "[1/3] Generating self-signed code signing certificate: ${CERT_NAME}..."
-openssl req -x509 -newkey rsa:2048 -nodes \
+"$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes \
   -keyout "$TMP_DIR/key.pem" \
   -out "$TMP_DIR/cert.pem" \
   -days 3650 \
   -config "$TMP_DIR/cert.cfg" >/dev/null 2>&1
 
-openssl pkcs12 -export \
+"$OPENSSL_BIN" pkcs12 -export \
   -inkey "$TMP_DIR/key.pem" \
   -in "$TMP_DIR/cert.pem" \
   -out "$TMP_DIR/cert.p12" \
