@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.log10
 import kotlin.math.sqrt
 
 /**
@@ -43,6 +44,17 @@ class DuplexAudioEngine(context: Context) {
         const val SAMPLE_RATE = 24000
         const val FRAME_SAMPLES_20MS = 480 // 20 ms @ 24 kHz
         const val FRAME_BYTES_20MS = FRAME_SAMPLES_20MS * 2 // 960 bytes
+
+        /**
+         * Maps normalized 16-bit PCM RMS (0.0..1.0) to a perceptual dBFS meter level (0.0..1.0).
+         * Floor at -62 dBFS (ambient noise -> 0.0), ceiling at -14 dBFS (loud speech -> 1.0)
+         * so desk/car-distance speech (-48..-20 dBFS) visibly animates the level indicator.
+         */
+        fun rmsToMeterLevel(rms: Float): Float {
+            if (!rms.isFinite() || rms <= 1e-6f) return 0f
+            val db = 20f * log10(rms)
+            return ((db + 62f) / 48f).coerceIn(0f, 1f)
+        }
     }
 
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -465,7 +477,7 @@ class DuplexAudioEngine(context: Context) {
                         sumSq += norm * norm
                     }
                     val rms = sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
-                    _micLevel.value = (rms * 3.8f).coerceIn(0f, 1f)
+                    _micLevel.value = rmsToMeterLevel(rms)
                 }
             }
         }
