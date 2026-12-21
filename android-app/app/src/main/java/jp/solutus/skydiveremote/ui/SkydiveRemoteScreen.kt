@@ -403,7 +403,7 @@ fun SkydiveRemoteScreen(
                         isRemoteTouchEnabled = isRemoteTouchEnabled,
                         onToggleRemoteTouch = {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            viewModel.toggleRemoteTouch()
+                            viewModel.toggleRemoteTouchMode()
                         },
                         onTogglePrecisionRail = {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)

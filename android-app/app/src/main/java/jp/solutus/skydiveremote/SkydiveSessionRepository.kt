@@ -873,6 +873,34 @@ class SkydiveSessionRepository(private val appContext: Context) {
         return true
     }
 
+    fun selectRemoteDisplay(displayId: Long) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のため画面を切り替えられません")
+            return
+        }
+        preferredDisplayId = displayId
+        prefs.edit().putLong("preferred_display_id", displayId).apply()
+        pendingReconnectDisplayRestore = false
+        relayClient.sendSelectDisplay(displayId)
+        val picked = remoteDisplays.value.firstOrNull { it.id == displayId }
+        val label = picked?.name ?: "Display $displayId"
+        showActionFeedback("表示画面を切替: $label")
+    }
+
+    fun cycleRemoteDisplay() {
+        val nextId = RemoteDisplayProtocol.nextDisplayIdToCycle(
+            displays = remoteDisplays.value,
+            activeDisplayId = activeDisplayId.value
+        ) ?: return
+        selectRemoteDisplay(nextId)
+    }
+
+    fun refreshRemoteDisplays() {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        relayClient.sendListDisplays()
+        showActionFeedback("Macの画面一覧を更新しました")
+    }
+
     private fun showActionFeedback(message: String) {
         _actionToast.value = message
         toastJob?.cancel()
