@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Skydive Remote"
 BUNDLE_ID="${SKYDIVE_BUNDLE_ID:-jp.solutus.skydiveremote.machost}"
-VERSION="${SKYDIVE_VERSION:-1.1.0}"
+VERSION="${SKYDIVE_VERSION:-1.2.0}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 APK_PATH="${APK_PATH:-}"
 SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:-}"

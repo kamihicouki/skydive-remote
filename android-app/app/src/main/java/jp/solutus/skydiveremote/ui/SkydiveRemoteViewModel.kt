@@ -8,6 +8,7 @@ import jp.solutus.skydiveremote.network.ConnectionProfile
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.network.RemoteDisplayInfo
 import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
@@ -29,6 +30,9 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
     val hostSupportsRemoteInput: StateFlow<Boolean> = repository.hostSupportsRemoteInput
     val hostSupportsH264: StateFlow<Boolean> = repository.hostSupportsH264
     val hostSupportsAdpcmAudio: StateFlow<Boolean> = repository.hostSupportsAdpcmAudio
+    val hostSupportsDisplaySelect: StateFlow<Boolean> = repository.hostSupportsDisplaySelect
+    val remoteDisplays: StateFlow<List<RemoteDisplayInfo>> = repository.remoteDisplays
+    val activeDisplayId: StateFlow<Long?> = repository.activeDisplayId
     val fps: StateFlow<Int> = repository.fps
     val rttMs: StateFlow<Long?> = repository.rttMs
     val micLevel: StateFlow<Float> = repository.micLevel
@@ -94,6 +98,9 @@ class SkydiveRemoteViewModel(application: Application) : AndroidViewModel(applic
         repository.sendRemoteText(text, submitReturn)
     fun sendRemoteKey(keyName: String) = repository.sendRemoteKey(keyName)
     fun cycleStreamQualityMode() { repository.cycleStreamQualityMode() }
+    fun selectRemoteDisplay(displayId: Long) = repository.selectRemoteDisplay(displayId)
+    fun cycleRemoteDisplay() = repository.cycleRemoteDisplay()
+    fun refreshRemoteDisplays() = repository.refreshRemoteDisplays()
     fun toggleSpeakerMute() = repository.toggleSpeakerMute()
     fun triggerToggleSkydive() { repository.triggerToggleSkydive() }
     fun triggerToggleSkydiveMic() { repository.triggerToggleSkydiveMic() }

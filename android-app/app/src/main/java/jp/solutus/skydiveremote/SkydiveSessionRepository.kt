@@ -13,6 +13,8 @@ import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.network.DisconnectReason
 import jp.solutus.skydiveremote.network.DiscoveredHost
 import jp.solutus.skydiveremote.network.DisplayFrame
+import jp.solutus.skydiveremote.network.RemoteDisplayInfo
+import jp.solutus.skydiveremote.network.RemoteDisplayProtocol
 import jp.solutus.skydiveremote.network.NetworkConnectivityMonitor
 import jp.solutus.skydiveremote.network.PairingUriParser
 import jp.solutus.skydiveremote.network.ReconnectPolicy
@@ -75,6 +77,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
     val hostSupportsH264: StateFlow<Boolean> = relayClient.hostSupportsH264
     val hostSupportsAdpcmAudio: StateFlow<Boolean> = relayClient.hostSupportsAdpcmAudio
     val hostSupportsVoiceTargets: StateFlow<Boolean> = relayClient.hostSupportsVoiceTargets
+    val hostSupportsDisplaySelect: StateFlow<Boolean> = relayClient.hostSupportsDisplaySelect
+    val remoteDisplays: StateFlow<List<RemoteDisplayInfo>> = relayClient.remoteDisplays
+    val activeDisplayId: StateFlow<Long?> = relayClient.activeDisplayId
     val macActiveTarget: StateFlow<MacActiveTarget> = relayClient.macActiveTarget
     val fps: StateFlow<Int> = relayClient.fps
     val rttMs: StateFlow<Long?> = relayClient.rttMs
@@ -159,6 +164,8 @@ class SkydiveSessionRepository(private val appContext: Context) {
     private var hasMicPermission: Boolean = checkMicPermission()
     private var isPhoneInForeground: Boolean = false
     private var wantsConnected: Boolean = false
+    private var preferredDisplayId: Long? = prefs.getLong("preferred_display_id", -1L).takeIf { it > 0L }
+    private var pendingReconnectDisplayRestore: Boolean = false
     private var reconnectJob: Job? = null
     private var toastJob: Job? = null
 
@@ -181,11 +188,26 @@ class SkydiveSessionRepository(private val appContext: Context) {
                 }
             }
         }
+        relayClient.onDisplayCatalogReceived = { catalog ->
+            scope.launch {
+                if (pendingReconnectDisplayRestore) {
+                    pendingReconnectDisplayRestore = false
+                    val targetToRestore = RemoteDisplayProtocol.reconcileSelectionOnReconnect(
+                        catalog = catalog,
+                        preferredDisplayId = preferredDisplayId
+                    )
+                    if (targetToRestore != null) {
+                        relayClient.sendSelectDisplay(targetToRestore)
+                    }
+                }
+            }
+        }
         relayClient.onConnected = {
             scope.launch {
                 reconnectJob?.cancel()
                 reconnectJob = null
                 _reconnectAttempt.value = 0
+                pendingReconnectDisplayRestore = (preferredDisplayId != null)
                 if (activeAttemptEndpoint.isNotBlank()) {
                     _endpointText.value = activeAttemptEndpoint
                     _tokenText.value = activeAttemptToken
@@ -849,6 +871,34 @@ class SkydiveSessionRepository(private val appContext: Context) {
         relayClient.sendShortcut("emergency_stop")
         showActionFeedback("緊急停止 (⇧⌘.) を送信しました")
         return true
+    }
+
+    fun selectRemoteDisplay(displayId: Long) {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+            showActionFeedback("未接続のため画面を切り替えられません")
+            return
+        }
+        preferredDisplayId = displayId
+        prefs.edit().putLong("preferred_display_id", displayId).apply()
+        pendingReconnectDisplayRestore = false
+        relayClient.sendSelectDisplay(displayId)
+        val picked = remoteDisplays.value.firstOrNull { it.id == displayId }
+        val label = picked?.name ?: "Display $displayId"
+        showActionFeedback("表示画面を切替: $label")
+    }
+
+    fun cycleRemoteDisplay() {
+        val nextId = RemoteDisplayProtocol.nextDisplayIdToCycle(
+            displays = remoteDisplays.value,
+            activeDisplayId = activeDisplayId.value
+        ) ?: return
+        selectRemoteDisplay(nextId)
+    }
+
+    fun refreshRemoteDisplays() {
+        if (connectionStatus.value != ConnectionStatus.CONNECTED) return
+        relayClient.sendListDisplays()
+        showActionFeedback("Macの画面一覧を更新しました")
     }
 
     private fun showActionFeedback(message: String) {

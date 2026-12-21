@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import SkydiveAnnotationCore
 
 /// Injects remote mouse, scroll, text, and navigation key events on macOS via CoreGraphics.
 /// Requires macOS Accessibility permission (`AXIsProcessTrusted()`).
@@ -194,19 +195,18 @@ enum RemoteInputInjector {
         normalizedY: Double,
         displayID: CGDirectDisplayID
     ) -> CGPoint? {
-        guard normalizedX.isFinite, normalizedY.isFinite else { return nil }
         let bounds = CGDisplayBounds(displayID)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-
-        let clampedX = min(max(normalizedX, 0.0), 1.0)
-        let clampedY = min(max(normalizedY, 0.0), 1.0)
-        let maxOffsetX = max(bounds.width - 1.0, 0.0)
-        let maxOffsetY = max(bounds.height - 1.0, 0.0)
-
-        return CGPoint(
-            x: bounds.origin.x + clampedX * maxOffsetX,
-            y: bounds.origin.y + clampedY * maxOffsetY
-        )
+        guard let mapped = DisplaySelectionPolicy.mapNormalizedPoint(
+            normalizedX: normalizedX,
+            normalizedY: normalizedY,
+            boundsOriginX: Double(bounds.origin.x),
+            boundsOriginY: Double(bounds.origin.y),
+            boundsWidth: Double(bounds.width),
+            boundsHeight: Double(bounds.height)
+        ) else {
+            return nil
+        }
+        return CGPoint(x: mapped.x, y: mapped.y)
     }
 
     private static func postUnicodeChunk(_ chunk: [UniChar], source: CGEventSource) {

@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import SkydiveAnnotationCore
 
 /// Manages a lightweight macOS menu bar (`NSStatusItem`) controller for Skydive Remote Mac Host,
 /// displaying connection status, macOS permission diagnostics, copyable LAN/Tailscale endpoints,
@@ -17,6 +18,8 @@ final class MenuBarStatusController: NSObject {
         var accessibilityGranted: Bool
         var autoMicSwitchEnabled: Bool = true
         var isMicSwitchedNow: Bool = false
+        var availableDisplays: [DisplayDescriptor] = []
+        var activeDisplayId: UInt32? = nil
 
         static func withLivePermissions(
             port: UInt16,
@@ -25,7 +28,9 @@ final class MenuBarStatusController: NSObject {
             presetName: String,
             targetAudioDevice: String,
             autoMicSwitchEnabled: Bool = true,
-            isMicSwitchedNow: Bool = false
+            isMicSwitchedNow: Bool = false,
+            availableDisplays: [DisplayDescriptor] = [],
+            activeDisplayId: UInt32? = nil
         ) -> HostStatusSnapshot {
             HostStatusSnapshot(
                 port: port,
@@ -36,7 +41,9 @@ final class MenuBarStatusController: NSObject {
                 screenCaptureGranted: CGPreflightScreenCaptureAccess(),
                 accessibilityGranted: AXIsProcessTrusted(),
                 autoMicSwitchEnabled: autoMicSwitchEnabled,
-                isMicSwitchedNow: isMicSwitchedNow
+                isMicSwitchedNow: isMicSwitchedNow,
+                availableDisplays: availableDisplays,
+                activeDisplayId: activeDisplayId
             )
         }
     }
@@ -55,6 +62,8 @@ final class MenuBarStatusController: NSObject {
     var onToggleSkydive: (() -> Void)?
     var onEmergencyStop: (() -> Void)?
     var onSelectPreset: ((String) -> Void)?
+    var onSelectDisplay: ((UInt32) -> Void)?
+    var onRefreshDisplays: (() -> Void)?
     var onOpenSetupWindow: (() -> Void)?
     var onToggleAutoMicSwitch: ((Bool) -> Void)?
     var onQuitRequested: (() -> Void)?
@@ -178,9 +187,11 @@ final class MenuBarStatusController: NSObject {
             } else {
                 button.title = snapshot.clientCount > 0 ? "Skydive(\(snapshot.clientCount))" : "Skydive"
             }
+            let activeDisplaySummary = activeDisplayShortLabel(for: snapshot)
+            let displaySuffix = activeDisplaySummary.isEmpty ? "" : " · \(activeDisplaySummary)"
             button.toolTip = snapshot.clientCount > 0
-                ? "Skydive Remote: \(snapshot.clientCount)台接続中 (ポート \(snapshot.port))"
-                : "Skydive Remote: クライアント待機中 (ポート \(snapshot.port))"
+                ? "Skydive Remote: \(snapshot.clientCount)台接続中 (ポート \(snapshot.port))\(displaySuffix)"
+                : "Skydive Remote: クライアント待機中 (ポート \(snapshot.port))\(displaySuffix)"
         }
 
         statusItem.menu = buildMenu(for: snapshot)
@@ -196,6 +207,10 @@ final class MenuBarStatusController: NSObject {
             ? "待受中: \(snapshot.clientCount)台接続 (ポート \(snapshot.port))"
             : "クライアント待機中 (ポート \(snapshot.port))"
         menu.addItem(makeInfoItem(title: headerTitle))
+        let activeDisplaySummary = activeDisplayShortLabel(for: snapshot)
+        if !activeDisplaySummary.isEmpty {
+            menu.addItem(makeInfoItem(title: "現在画面: \(activeDisplaySummary)"))
+        }
         menu.addItem(.separator())
 
         // 2. Permission & audio diagnostics
@@ -248,6 +263,52 @@ final class MenuBarStatusController: NSObject {
             }
         }
         menu.addItem(.separator())
+
+        // 3.5 Capture display submenu
+        let displaySubmenu = NSMenu(title: "キャプチャ画面")
+        displaySubmenu.autoenablesItems = false
+        if snapshot.availableDisplays.isEmpty {
+            displaySubmenu.addItem(makeInfoItem(title: "ディスプレイ未検出"))
+        } else {
+            for display in snapshot.availableDisplays {
+                let kindTag: String
+                switch display.kind {
+                case .builtin: kindTag = "[内蔵]"
+                case .physical: kindTag = "[物理]"
+                case .virtual: kindTag = "[仮想]"
+                case .unknown: kindTag = ""
+                }
+                let mainTag = display.isMain ? " ★" : ""
+                let title = "\(kindTag) \(display.name)\(mainTag) (\(display.width)x\(display.height))"
+                let item = NSMenuItem(
+                    title: title.trimmingCharacters(in: .whitespaces),
+                    action: #selector(handleSelectDisplay(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = NSNumber(value: display.id)
+                item.isEnabled = true
+                item.state = (snapshot.activeDisplayId == display.id) ? .on : .off
+                displaySubmenu.addItem(item)
+            }
+        }
+        displaySubmenu.addItem(.separator())
+        let refreshDisplayItem = NSMenuItem(
+            title: "画面一覧を更新",
+            action: #selector(handleRefreshDisplays(_:)),
+            keyEquivalent: ""
+        )
+        refreshDisplayItem.target = self
+        refreshDisplayItem.isEnabled = true
+        displaySubmenu.addItem(refreshDisplayItem)
+
+        let displayRootTitle = activeDisplaySummary.isEmpty
+            ? "キャプチャ画面"
+            : "キャプチャ画面: \(activeDisplaySummary)"
+        let displayRoot = NSMenuItem(title: displayRootTitle, action: nil, keyEquivalent: "")
+        displayRoot.submenu = displaySubmenu
+        displayRoot.isEnabled = true
+        menu.addItem(displayRoot)
 
         // 4. Stream presets submenu
         let presetSubmenu = NSMenu(title: "画質プリセット")
@@ -307,6 +368,21 @@ final class MenuBarStatusController: NSObject {
         return menu
     }
 
+    private func activeDisplayShortLabel(for snapshot: HostStatusSnapshot) -> String {
+        guard let activeId = snapshot.activeDisplayId,
+              let display = snapshot.availableDisplays.first(where: { $0.id == activeId }) else {
+            return ""
+        }
+        let kindTag: String
+        switch display.kind {
+        case .builtin: kindTag = "[内蔵]"
+        case .physical: kindTag = "[物理]"
+        case .virtual: kindTag = "[仮想]"
+        case .unknown: kindTag = ""
+        }
+        return "\(kindTag) \(display.name)".trimmingCharacters(in: .whitespaces)
+    }
+
     @MainActor
     private func makeInfoItem(title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -357,6 +433,17 @@ final class MenuBarStatusController: NSObject {
     @objc private func handleSelectPreset(_ sender: NSMenuItem) {
         guard let modeKey = sender.representedObject as? String else { return }
         onSelectPreset?(modeKey)
+    }
+
+    @MainActor
+    @objc private func handleSelectDisplay(_ sender: NSMenuItem) {
+        guard let num = sender.representedObject as? NSNumber else { return }
+        onSelectDisplay?(num.uint32Value)
+    }
+
+    @MainActor
+    @objc private func handleRefreshDisplays(_ sender: NSMenuItem) {
+        onRefreshDisplays?()
     }
 
     @MainActor
