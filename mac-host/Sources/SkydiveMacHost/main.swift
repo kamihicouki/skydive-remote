@@ -210,14 +210,24 @@ let annotationDetector: OverlayAnnotationDetector? = options.detectAnnotations
         debugLogging: options.debugAnnotations
     )
     : nil
+enum ActivePttDriveTarget {
+    case none
+    case skydive
+    case gemini
+}
+
 let skydiveController = SkydiveController()
+let geminiVoiceController = GeminiVoiceController()
 let frontmostMonitor = FrontmostAppMonitor(skydiveController: skydiveController)
 
 let pttSessionLock = NSLock()
 var isPttSessionActive = false
 var pttGeneration: UInt64 = 0
 var currentPttAutoMute: Bool = true
+var currentPttAutoSubmit: Bool = true
+var activePttDriveTarget: ActivePttDriveTarget = .none
 var unmutedSkydiveInSession: Bool = false
+var toggledGeminiInSession: Bool = false
 var pendingPttReleaseItem: DispatchWorkItem? = nil
 
 let inputQueue = DispatchQueue(label: "jp.solutus.skydive.input", qos: .userInteractive)
@@ -330,7 +340,7 @@ frontmostMonitor.onActiveTargetChanged = { [weak server] classification in
     server?.broadcastActiveTarget(payload: classification.toWirePayload())
 }
 
-server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostMonitor, weak annotationDetector, weak skydiveController] target, autoMute in
+server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostMonitor, weak annotationDetector, weak skydiveController, weak geminiVoiceController] target, autoMute, autoSubmit in
     pttSessionLock.lock()
     pendingPttReleaseItem?.cancel()
     pendingPttReleaseItem = nil
@@ -339,9 +349,12 @@ server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostM
         isPttSessionActive = true
         pttGeneration &+= 1
         currentPttAutoMute = autoMute
+        currentPttAutoSubmit = autoSubmit
+        activePttDriveTarget = .none
         unmutedSkydiveInSession = false
+        toggledGeminiInSession = false
         // Hold BlackHole playback drain briefly so opening speech frames arriving during
-        // the 40-180ms Skydive unmute handshake are buffered rather than lost.
+        // the 40-180ms mic-activation handshake are buffered rather than lost.
         blackHoleOutput?.setDrainPaused(true)
     }
     let sessionGen = pttGeneration
@@ -357,7 +370,7 @@ server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostM
             blackHoleOutput?.setDrainPaused(false)
         }
 
-        // 1. Switch macOS default input to BlackHole 2ch SYNCHRONOUSLY before unmuting Skydive
+        // 1. Switch macOS default input to BlackHole 2ch SYNCHRONOUSLY before starting Skydive or Web Gemini mic
         let micOutcome = micSwitcher?.activateForPttSync()
         if micOutcome?.didSwitchJustNow == true {
             usleep(45_000)
@@ -368,31 +381,64 @@ server.onPttStarted = { [weak blackHoleOutput, weak micSwitcher, weak frontmostM
         pttSessionLock.unlock()
         guard stillActive else { return }
 
-        // 2. Ensure OpenAI Skydive is visible and its microphone is UNMUTED (`Unmute microphone · ⌘D` -> active)
-        let shouldDriveSkydive: Bool
+        // 2. Resolve whether to drive OpenAI Skydive or Web Gemini direct microphone button
+        let driveTarget: ActivePttDriveTarget
         switch target {
         case .skydive:
-            shouldDriveSkydive = true
+            driveTarget = .skydive
+        case .gemini:
+            driveTarget = .gemini
         case .auto:
             if let snapshot = frontmostMonitor?.currentSnapshot() {
-                shouldDriveSkydive = (VoiceTargetClassifier.classify(snapshot: snapshot).route == .skydiveAudio)
+                let classified = VoiceTargetClassifier.classify(snapshot: snapshot)
+                switch classified.route {
+                case .geminiAudio:
+                    driveTarget = .gemini
+                case .skydiveAudio:
+                    driveTarget = .skydive
+                case .textInjection:
+                    driveTarget = .none
+                }
             } else {
-                shouldDriveSkydive = true
+                driveTarget = .skydive
             }
-        case .antigravity, .gemini:
-            shouldDriveSkydive = false
+        case .antigravity:
+            driveTarget = .none
         }
 
-        if shouldDriveSkydive, let ctrl = skydiveController {
-            let result = ctrl.ensureUnmutedForLiveVoice {
-                annotationDetector?.notifyShortcut(.toggleSkydive)
+        pttSessionLock.lock()
+        if isPttSessionActive && pttGeneration == sessionGen {
+            activePttDriveTarget = driveTarget
+        }
+        pttSessionLock.unlock()
+
+        switch driveTarget {
+        case .skydive:
+            if let ctrl = skydiveController {
+                let result = ctrl.ensureUnmutedForLiveVoice {
+                    annotationDetector?.notifyShortcut(.toggleSkydive)
+                }
+                pttSessionLock.lock()
+                if isPttSessionActive && pttGeneration == sessionGen {
+                    unmutedSkydiveInSession = result.toggledBySession
+                }
+                pttSessionLock.unlock()
+                frontmostMonitor?.publishCurrentImmediately()
             }
-            pttSessionLock.lock()
-            if isPttSessionActive && pttGeneration == sessionGen {
-                unmutedSkydiveInSession = result.toggledBySession
+
+        case .gemini:
+            if let gCtrl = geminiVoiceController {
+                let result = gCtrl.ensureListening(frontmostMonitor: frontmostMonitor)
+                pttSessionLock.lock()
+                if isPttSessionActive && pttGeneration == sessionGen {
+                    toggledGeminiInSession = result.toggledBySession
+                }
+                pttSessionLock.unlock()
+                frontmostMonitor?.publishCurrentImmediately()
             }
-            pttSessionLock.unlock()
-            frontmostMonitor?.publishCurrentImmediately()
+
+        case .none:
+            break
         }
     }
 }
@@ -401,7 +447,7 @@ server.onPttAudioPacket = { [weak blackHoleOutput] pcm in
     blackHoleOutput?.enqueuePCM24kMono(pcm)
 }
 
-server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveController, weak frontmostMonitor] in
+server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveController, weak geminiVoiceController, weak frontmostMonitor] in
     pttSessionLock.lock()
     guard isPttSessionActive else {
         pttSessionLock.unlock()
@@ -410,8 +456,13 @@ server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveCo
     isPttSessionActive = false
     let expectedGen = pttGeneration
     let shouldAutoMute = currentPttAutoMute
-    let toggledBySession = unmutedSkydiveInSession
+    let shouldAutoSubmit = currentPttAutoSubmit
+    let driveTarget = activePttDriveTarget
+    let toggledSkydive = unmutedSkydiveInSession
+    let toggledGemini = toggledGeminiInSession
+    activePttDriveTarget = .none
     unmutedSkydiveInSession = false
+    toggledGeminiInSession = false
     pendingPttReleaseItem?.cancel()
 
     // Ensure drain gate is open so buffered audio finishes playing into BlackHole during the 260ms tail window
@@ -426,8 +477,20 @@ server.onPttReleased = { [weak blackHoleOutput, weak micSwitcher, weak skydiveCo
         pttSessionLock.unlock()
         guard !abortedByNewSession else { return }
 
-        if shouldAutoMute {
-            skydiveController?.muteAfterLiveVoice(toggledBySession: toggledBySession)
+        switch driveTarget {
+        case .skydive:
+            if shouldAutoMute {
+                skydiveController?.muteAfterLiveVoice(toggledBySession: toggledSkydive)
+            }
+        case .gemini:
+            if shouldAutoMute {
+                geminiVoiceController?.stopListening(
+                    toggledBySession: toggledGemini,
+                    autoSubmit: shouldAutoSubmit
+                )
+            }
+        case .none:
+            break
         }
         blackHoleOutput?.flushSilence()
         micSwitcher?.scheduleRestoreAfterPtt()

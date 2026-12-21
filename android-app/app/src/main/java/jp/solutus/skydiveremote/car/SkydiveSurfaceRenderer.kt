@@ -14,6 +14,7 @@ import androidx.car.app.SurfaceContainer
 import jp.solutus.skydiveremote.SkydiveSessionRepository
 import jp.solutus.skydiveremote.network.ConnectionStatus
 import jp.solutus.skydiveremote.tracking.ViewportTransformCalculator
+import jp.solutus.skydiveremote.voice.VoiceTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,6 +58,8 @@ class SkydiveSurfaceRenderer(
 
     private var frameObserverJob: Job? = null
     private var statusObserverJob: Job? = null
+    private var viewportObserverJob: Job? = null
+    private var phoneMicObserverJob: Job? = null
     private var micObserverJob: Job? = null
     private var animationTickJob: Job? = null
 
@@ -163,17 +166,32 @@ class SkydiveSurfaceRenderer(
                 renderFrame()
             }
         }
-        micObserverJob = scope.launch {
-            repository.isCarMicActive.collectLatest { active ->
+        viewportObserverJob = scope.launch {
+            repository.sharedViewportState.collectLatest {
                 renderFrame()
-                animationTickJob?.cancel()
-                if (active) {
-                    animationTickJob = scope.launch {
-                        while (isActive && repository.isCarMicActive.value) {
-                            renderFrame()
-                            delay(66L) // ~15 fps live audio meter updates while speaking
-                        }
-                    }
+            }
+        }
+        phoneMicObserverJob = scope.launch {
+            repository.isPttHeld.collectLatest {
+                updateMicAnimationLoop()
+            }
+        }
+        micObserverJob = scope.launch {
+            repository.isCarMicActive.collectLatest {
+                updateMicAnimationLoop()
+            }
+        }
+    }
+
+    private fun updateMicAnimationLoop() {
+        val active = repository.isCarMicActive.value || repository.isPttHeld.value
+        renderFrame()
+        animationTickJob?.cancel()
+        if (active) {
+            animationTickJob = scope.launch {
+                while (isActive && (repository.isCarMicActive.value || repository.isPttHeld.value)) {
+                    renderFrame()
+                    delay(66L) // ~15 fps live audio meter updates while speaking
                 }
             }
         }
@@ -184,6 +202,10 @@ class SkydiveSurfaceRenderer(
         frameObserverJob = null
         statusObserverJob?.cancel()
         statusObserverJob = null
+        viewportObserverJob?.cancel()
+        viewportObserverJob = null
+        phoneMicObserverJob?.cancel()
+        phoneMicObserverJob = null
         micObserverJob?.cancel()
         micObserverJob = null
         animationTickJob?.cancel()
@@ -223,12 +245,34 @@ class SkydiveSurfaceRenderer(
 
         val frame = repository.displayFrame.value
         val status = repository.connectionStatus.value
-        val micActive = repository.isCarMicActive.value
+        val micActive = repository.isCarMicActive.value || repository.isPttHeld.value
 
         if (frame != null && !frame.androidBitmap.isRecycled) {
             val bmp = frame.androidBitmap
             val followMode = repository.followMode.value
             val annotation = repository.annotationState.value
+            val sharedVp = repository.sharedViewportState.value
+
+            val manualScale = if (sharedVp.isManualZoomActive) sharedVp.manualScale else 1f
+            val (manualOx, manualOy) = if (sharedVp.isManualZoomActive) {
+                ViewportTransformCalculator.normalizedFocusToOffsets(
+                    scale = manualScale,
+                    focusNormX = sharedVp.focusNormX,
+                    focusNormY = sharedVp.focusNormY,
+                    containerWidth = width,
+                    containerHeight = height,
+                    bitmapWidth = bmp.width.toFloat(),
+                    bitmapHeight = bmp.height.toFloat()
+                )
+            } else {
+                0f to 0f
+            }
+
+            // Landscape car displays (16:9) have heightFitScale ~= 1.0, so enforce a readable close-up
+            // cursor-follow scale synced with Pixel 8's effective zoom whenever follow mode is active.
+            val carCursorFollowScale = maxOf(2.15f, sharedVp.phoneEffectiveScale)
+                .coerceIn(1.8f, ViewportTransformCalculator.MAX_AUTO_SCALE)
+
             val camera = ViewportTransformCalculator.compute(
                 containerWidth = width,
                 containerHeight = height,
@@ -238,7 +282,11 @@ class SkydiveSurfaceRenderer(
                 cursorX = frame.cursorX,
                 cursorY = frame.cursorY,
                 annotation = annotation,
-                nowMs = System.currentTimeMillis()
+                nowMs = System.currentTimeMillis(),
+                manualScale = manualScale,
+                manualOffsetX = manualOx,
+                manualOffsetY = manualOy,
+                minCursorFollowScale = carCursorFollowScale
             )
 
             if (!hasInitializedCamera) {
@@ -336,8 +384,19 @@ class SkydiveSurfaceRenderer(
             val fps = repository.fps.value
             val rtt = repository.rttMs.value
             val mode = repository.followMode.value.buttonLabel
+            val selectedTarget = repository.selectedVoiceTarget.value
+            val targetLabel = if (selectedTarget == VoiceTarget.AUTO) {
+                "Auto(${repository.macActiveTarget.value.displayAppName})"
+            } else {
+                selectedTarget.label
+            }
+            val triggerLabel = repository.micTriggerMode.value.shortLabel
             val badge = buildString {
                 append(mode)
+                append(" · ")
+                append(targetLabel)
+                append(" · ")
+                append(triggerLabel)
                 if (fps > 0) append("  ${fps}fps")
                 if (rtt != null) append("  ${rtt}ms")
             }

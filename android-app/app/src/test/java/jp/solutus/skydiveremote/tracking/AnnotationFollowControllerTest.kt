@@ -218,4 +218,47 @@ class AnnotationFollowControllerTest {
         assertEquals(FocusTarget.ANNOTATION, cam.focusTarget)
         assertTrue("Wide annotation should zoom out below 1.2f to avoid horizontal clipping, got ${cam.targetScale}", cam.targetScale in 1.0f..1.2f)
     }
+
+    @Test
+    fun landscapeCarDisplayZoomsAndTracksCursorWithMinCursorFollowScaleAndSyncedFocus() {
+        // 961x540 landscape car display showing 1280x800 Mac screen has heightFitScale == 1.0f
+        val carCam = ViewportTransformCalculator.compute(
+            containerWidth = 961f,
+            containerHeight = 540f,
+            bitmapWidth = 1280f,
+            bitmapHeight = 800f,
+            followMode = FollowMode.ANNOTATION_AND_CURSOR,
+            cursorX = 0.85f,
+            cursorY = 0.20f,
+            annotation = AnnotationState.Inactive,
+            nowMs = 10_000L,
+            minCursorFollowScale = 2.15f
+        )
+        assertEquals(FocusTarget.CURSOR, carCam.focusTarget)
+        assertEquals(2.15f, carCam.targetScale, 0.001f)
+        assertTrue("Cursor on right side must pan left (negative offsetX)", carCam.targetOffsetX < -100f)
+        assertTrue("Cursor near top must pan down (positive offsetY)", carCam.targetOffsetY > 100f)
+
+        // Normalized focus round-trip from portrait Pixel 8 to landscape car display
+        val (normX, normY) = ViewportTransformCalculator.offsetsToNormalizedFocus(
+            scale = 2.5f,
+            offsetX = -300f,
+            offsetY = 150f,
+            drawnWidth = 1080f,
+            drawnHeight = 675f
+        )
+        assertTrue(normX > 0.5f)
+        assertTrue(normY < 0.5f)
+        val (carOx, carOy) = ViewportTransformCalculator.normalizedFocusToOffsets(
+            scale = 2.5f,
+            focusNormX = normX,
+            focusNormY = normY,
+            containerWidth = 961f,
+            containerHeight = 540f,
+            bitmapWidth = 1280f,
+            bitmapHeight = 800f
+        )
+        assertTrue(carOx < 0f)
+        assertTrue(carOy > 0f)
+    }
 }

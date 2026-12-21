@@ -39,7 +39,7 @@ final class WebSocketRelayServer {
         }
     }
 
-    var onPttStarted: ((VoiceTargetMode, Bool) -> Void)?
+    var onPttStarted: ((VoiceTargetMode, Bool, Bool) -> Void)?
     var onPttAudioPacket: ((Data) -> Void)?
     var onPttReleased: (() -> Void)?
     var onVoiceTextRequested: ((VoiceTargetMode, String, Bool) -> Void)?
@@ -487,7 +487,7 @@ final class WebSocketRelayServer {
         switch packetType {
         case 0x03:
             if data.count > 1 {
-                onPttStarted?(.skydive, true)
+                onPttStarted?(.skydive, true, true)
                 let pcmPayload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
                 onPttAudioPacket?(pcmPayload)
             }
@@ -499,7 +499,7 @@ final class WebSocketRelayServer {
                 let decodedPcm = pttAdpcmDecoder.decodeToPcmS16LE(adpcmPayload: adpcmPayload)
                 audioCodecLock.unlock()
                 if !decodedPcm.isEmpty {
-                    onPttStarted?(.skydive, true)
+                    onPttStarted?(.skydive, true, true)
                     onPttAudioPacket?(decodedPcm)
                 }
             }
@@ -592,7 +592,8 @@ final class WebSocketRelayServer {
         case "ptt_start":
             let target = VoiceTargetMode.from(wireValue: json["target"] as? String)
             let autoMute = (json["autoMute"] as? Bool) ?? true
-            onPttStarted?(target, autoMute)
+            let autoSubmit = (json["autoSubmit"] as? Bool) ?? true
+            onPttStarted?(target, autoMute, autoSubmit)
 
         case "voice_text":
             if let text = json["text"] as? String, !text.isEmpty {

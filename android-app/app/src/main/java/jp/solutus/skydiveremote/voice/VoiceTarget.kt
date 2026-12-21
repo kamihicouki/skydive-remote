@@ -11,7 +11,7 @@ enum class VoiceTarget(
     AUTO("auto", "Auto", "Macの前面ウィンドウを自動判定"),
     SKYDIVE("skydive", "Skydive", "Skydiveへ音声またはテキスト指示を送信"),
     ANTIGRAVITY("antigravity", "Antigravity", "音声認識してAntigravityへ入力"),
-    GEMINI("gemini", "Gemini", "音声認識してGeminiへ入力");
+    GEMINI("gemini", "Gemini", "Web Geminiのマイクを直接開始し音声送信");
 
     fun next(): VoiceTarget = when (this) {
         AUTO -> SKYDIVE
@@ -141,9 +141,10 @@ object VoiceTargetRouter {
     fun isTargetingSkydive(selected: VoiceTarget, macTarget: MacActiveTarget): Boolean {
         if (selected == VoiceTarget.SKYDIVE) return true
         if (selected != VoiceTarget.AUTO) return false
+        val isGeminiRoute = macTarget.route == "gemini_audio" || macTarget.resolved == "gemini"
+        if (isGeminiRoute) return false
         val isTextRoute = macTarget.route == "text_injection" ||
             macTarget.resolved == "antigravity" ||
-            macTarget.resolved == "gemini" ||
             macTarget.resolved == "text" ||
             macTarget.hasTextInput
         return !isTextRoute
@@ -176,24 +177,30 @@ object VoiceTargetRouter {
                 displayTargetName = "Antigravity"
             )
 
-            VoiceTarget.GEMINI -> EffectiveVoiceRoute.TextDictation(
+            VoiceTarget.GEMINI -> EffectiveVoiceRoute.SkydiveAudio(
                 wireTarget = VoiceTarget.GEMINI.wireKey,
-                displayTargetName = "Gemini"
+                willAutoOpenSkydive = false
             )
 
             VoiceTarget.AUTO -> {
-                val isTextRoute = macTarget.route == "text_injection" ||
-                    macTarget.resolved == "antigravity" ||
-                    macTarget.resolved == "gemini" ||
-                    macTarget.resolved == "text" ||
-                    macTarget.hasTextInput
-                if (isTextRoute) {
-                    EffectiveVoiceRoute.TextDictation(
+                val isGeminiAudio = macTarget.route == "gemini_audio" ||
+                    macTarget.resolved == "gemini"
+                val isTextRoute = !isGeminiAudio && (
+                    macTarget.route == "text_injection" ||
+                        macTarget.resolved == "antigravity" ||
+                        macTarget.resolved == "text" ||
+                        macTarget.hasTextInput
+                    )
+                when {
+                    isGeminiAudio -> EffectiveVoiceRoute.SkydiveAudio(
+                        wireTarget = VoiceTarget.AUTO.wireKey,
+                        willAutoOpenSkydive = false
+                    )
+                    isTextRoute -> EffectiveVoiceRoute.TextDictation(
                         wireTarget = VoiceTarget.AUTO.wireKey,
                         displayTargetName = macTarget.displayAppName
                     )
-                } else {
-                    when (skydiveInputMode) {
+                    else -> when (skydiveInputMode) {
                         SkydiveInputMode.LIVE_VOICE -> EffectiveVoiceRoute.SkydiveAudio(
                             wireTarget = VoiceTarget.AUTO.wireKey,
                             willAutoOpenSkydive = needsSkydiveActivation

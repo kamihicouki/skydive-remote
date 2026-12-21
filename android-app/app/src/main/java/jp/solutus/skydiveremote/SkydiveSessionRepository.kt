@@ -21,6 +21,7 @@ import jp.solutus.skydiveremote.network.StreamQualityMode
 import jp.solutus.skydiveremote.service.SkydiveForegroundService
 import jp.solutus.skydiveremote.tracking.AnnotationState
 import jp.solutus.skydiveremote.tracking.FollowMode
+import jp.solutus.skydiveremote.tracking.SharedViewportState
 import jp.solutus.skydiveremote.voice.AndroidSpeechDictationEngine
 import jp.solutus.skydiveremote.voice.EffectiveVoiceRoute
 import jp.solutus.skydiveremote.voice.MacActiveTarget
@@ -121,6 +122,9 @@ class SkydiveSessionRepository(private val appContext: Context) {
 
     private val _isViewportExpanded = MutableStateFlow(false)
     val isViewportExpanded: StateFlow<Boolean> = _isViewportExpanded.asStateFlow()
+
+    private val _sharedViewportState = MutableStateFlow(SharedViewportState())
+    val sharedViewportState: StateFlow<SharedViewportState> = _sharedViewportState.asStateFlow()
 
     private val _sttPartialText = MutableStateFlow("")
     val sttPartialText: StateFlow<String> = _sttPartialText.asStateFlow()
@@ -571,7 +575,26 @@ class SkydiveSessionRepository(private val appContext: Context) {
     fun setViewportExpanded(expanded: Boolean) {
         if (_isViewportExpanded.value == expanded) return
         _isViewportExpanded.value = expanded
+        _sharedViewportState.value = _sharedViewportState.value.copy(isViewportExpanded = expanded)
         showActionFeedback(if (expanded) "画面拡大表示モード（ピンチ・ダブルタップで最大6倍拡大）" else "標準分割モードに戻りました")
+    }
+
+    fun updatePhoneViewportState(
+        manualScale: Float,
+        focusNormX: Float,
+        focusNormY: Float,
+        phoneEffectiveScale: Float
+    ) {
+        val next = SharedViewportState(
+            manualScale = manualScale,
+            focusNormX = focusNormX.coerceIn(0f, 1f),
+            focusNormY = focusNormY.coerceIn(0f, 1f),
+            phoneEffectiveScale = phoneEffectiveScale.coerceAtLeast(1f),
+            isViewportExpanded = _isViewportExpanded.value
+        )
+        if (_sharedViewportState.value != next) {
+            _sharedViewportState.value = next
+        }
     }
 
     fun setZoomDetailWanted(wanted: Boolean) {
@@ -676,12 +699,21 @@ class SkydiveSessionRepository(private val appContext: Context) {
         }
     }
 
-    fun setCarMicStreamingState(active: Boolean) {
+    fun setCarMicStreamingState(
+        active: Boolean,
+        target: String? = null,
+        autoSubmit: Boolean = _voiceAutoSubmit.value
+    ) {
         val prev = _isCarMicActive.value
         _isCarMicActive.value = active
         audioEngine.setExternalMicActive(active)
         if (active && !prev) {
-            relayClient.sendPttStart()
+            val wireTarget = target ?: _selectedVoiceTarget.value.wireKey
+            relayClient.sendPttStart(
+                target = wireTarget,
+                autoSubmit = autoSubmit,
+                autoMute = true
+            )
         } else if (!active && prev) {
             relayClient.sendPttReleaseFlush()
         }
@@ -693,11 +725,21 @@ class SkydiveSessionRepository(private val appContext: Context) {
         audioEngine.updateExternalMicLevel(level)
     }
 
-    fun setFallbackPhoneMicStreaming(active: Boolean) {
+    fun setFallbackPhoneMicStreaming(
+        active: Boolean,
+        target: String? = null,
+        autoSubmit: Boolean = _voiceAutoSubmit.value
+    ) {
         if (active) {
             if (connectionStatus.value != ConnectionStatus.CONNECTED) return
             _isCarMicActive.value = true
-            relayClient.sendPttStart()
+            val wireTarget = target ?: _selectedVoiceTarget.value.wireKey
+            relayClient.sendPttStart(
+                target = wireTarget,
+                autoSubmit = autoSubmit,
+                autoMute = true
+            )
+            audioEngine.setMicInputMode(_micInputMode.value)
             audioEngine.start(hasMicPermission = checkMicPermission(), startLocalMic = true)
             audioEngine.setPttPressed(true)
         } else {
