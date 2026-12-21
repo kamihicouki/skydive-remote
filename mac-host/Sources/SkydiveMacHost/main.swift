@@ -9,11 +9,12 @@ struct HostCLIOptions {
     var port: UInt16 = 8787
     var setupPort: UInt16? = nil
     var deviceName: String = "BlackHole 2ch"
-    var displayIndex: Int = 0
+    var displayIndex: Int? = nil
     var initialPreset: StreamPreset = .auto
     var token: String? = nil
     var apkPath: String? = nil
     var listDevicesOnly: Bool = false
+    var listDisplaysOnly: Bool = false
     var detectAnnotations: Bool = true
     var strictOpenAIOverlays: Bool = false
     var debugAnnotations: Bool = false
@@ -83,6 +84,8 @@ struct HostCLIOptions {
                 opts.enableMenuBar = false
             case "--list-devices":
                 opts.listDevicesOnly = true
+            case "--list-displays":
+                opts.listDisplaysOnly = true
             case "--help", "-h":
                 printUsage()
                 exit(0)
@@ -106,7 +109,7 @@ struct HostCLIOptions {
           --setup-port <PORT>        Android QRセットアップ / APK配信 HTTPポート (既定: PORT+1 = 8788)
           --device, -d <NAME>        PTT音声の再生先仮想オーディオ名 (既定: "BlackHole 2ch")
           --apk <PATH>               QRセットアップで直接配信する Android APK のパス
-          --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 0)
+          --display <INDEX>          キャプチャ対象ディスプレイ番号 (既定: 物理/メイン画面を自動優先)
           --preset <auto|lan|mobile> 初期配信プリセット (既定: auto)
           --token <SECRET>           接続ハンドシェイク認証トークン (映像/音声/操作すべて保護)
           --no-auto-mic-switch       PTT押下時のみmacOSデフォルト入力を自動切替する機能を無効化
@@ -117,6 +120,7 @@ struct HostCLIOptions {
           --strict-openai-overlays   OpenAI/ChatGPT/Skydive系プロセスのオーバーレイのみ監視
           --debug-annotations        オーバーレイ注釈検出の診断ログを表示
           --list-devices             利用可能なオーディオ出力デバイス一覧を表示して終了
+          --list-displays            検出されたディスプレイ一覧（物理/仮想・ID・解像度）を表示して終了
         """)
     }
 }
@@ -161,6 +165,26 @@ if options.listDevicesOnly {
     for dev in BlackHoleAudioOutput.listOutputDevices() {
         print(" - [ID \(dev.id)] \(dev.name) (\(Int(dev.nominalSampleRate)) Hz, \(dev.outputChannels) ch)")
     }
+    exit(0)
+}
+
+if options.listDisplaysOnly {
+    let semaphore = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            let displays = try await ScreenAndAudioCapturer.listAvailableDisplays()
+            print("=== 検出された macOS ディスプレイ (物理優先順) ===")
+            for d in displays {
+                let mainLabel = d.isMain ? " [MAIN]" : ""
+                let kindLabel = d.isVirtual ? "virtual" : d.kind.rawValue
+                print(" - [idx=\(d.index), id=\(d.id), \(kindLabel)\(mainLabel)] \(d.name) (\(d.width)x\(d.height))")
+            }
+        } catch {
+            fputs("[エラー] ディスプレイ一覧の取得に失敗: \(error.localizedDescription)\n", stderr)
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
     exit(0)
 }
 
@@ -244,7 +268,9 @@ func makeSetupViewModel(clientCount: Int? = nil) -> SetupWindowController.ViewMo
         accessibilityGranted: AXIsProcessTrusted(),
         virtualMicName: blackHoleReady ? blackHoleOutput.targetDeviceName : "",
         autoMicSwitchEnabled: micSwitcher.isEnabled,
-        clientCount: clientCount ?? server.connectedClientCount
+        clientCount: clientCount ?? server.connectedClientCount,
+        availableDisplays: capturer.latestCatalogSnapshot?.displays ?? [],
+        activeDisplayId: capturer.latestCatalogSnapshot?.activeDisplayId ?? capturer.activeDisplay?.displayID
     )
 }
 
@@ -257,7 +283,9 @@ func refreshMenuBarStatus(clientCount: Int? = nil) {
         presetName: activePresetName,
         targetAudioDevice: blackHoleReady ? blackHoleOutput.targetDeviceName : "",
         autoMicSwitchEnabled: micSwitcher.isEnabled,
-        isMicSwitchedNow: micSwitcher.isSwitchedToVirtualMic
+        isMicSwitchedNow: micSwitcher.isSwitchedToVirtualMic,
+        availableDisplays: capturer.latestCatalogSnapshot?.displays ?? [],
+        activeDisplayId: capturer.latestCatalogSnapshot?.activeDisplayId ?? capturer.activeDisplay?.displayID
     )
     menuBarController.updateStatus(snapshot)
     setupWindowController.update(with: makeSetupViewModel(clientCount: count))
@@ -300,6 +328,16 @@ setupWindowController.onRefreshRequested = {
     refreshMenuBarStatus()
 }
 
+setupWindowController.onSelectDisplay = { [weak capturer] displayId in
+    Task {
+        do {
+            _ = try await capturer?.selectDisplay(displayId: displayId, index: nil)
+        } catch {
+            fputs("[警告] セットアップ画面からのディスプレイ切替失敗: \(error.localizedDescription)\n", stderr)
+        }
+    }
+}
+
 capturer.activeCodecNeeds = { [weak server] in
     server?.activeCodecDemands() ?? (false, false, false)
 }
@@ -318,6 +356,11 @@ capturer.onCursorOnlyFrame = { [weak server] cx, cy in
 
 capturer.onAudioChunk = { [weak server] pcm in
     server?.broadcastSystemAudio(pcmData: pcm)
+}
+
+capturer.onDisplayCatalogChanged = { [weak server] snapshot in
+    server?.broadcastDisplayCatalog(payload: snapshot.toWirePayload())
+    refreshMenuBarStatus()
 }
 
 capturer.onDisplayRecovered = { [weak annotationDetector] recoveredDisplay in
@@ -647,6 +690,38 @@ menuBarController.onEmergencyStop = { [weak annotationDetector, weak skydiveCont
     inputQueue.async {
         skydiveController?.stopSkydiveSession()
         frontmostMonitor?.publishCurrentImmediately()
+    }
+}
+
+server.onDisplayListRequested = { [weak capturer] in
+    Task {
+        _ = try? await capturer?.refreshDisplayCatalog(reason: "refresh")
+    }
+}
+
+server.onDisplaySelectRequested = { [weak capturer] displayId, index in
+    Task {
+        do {
+            _ = try await capturer?.selectDisplay(displayId: displayId, index: index)
+        } catch {
+            fputs("[警告] ディスプレイ切替失敗: \(error.localizedDescription)\n", stderr)
+        }
+    }
+}
+
+menuBarController.onSelectDisplay = { [weak capturer] displayId in
+    Task {
+        do {
+            _ = try await capturer?.selectDisplay(displayId: displayId, index: nil)
+        } catch {
+            fputs("[警告] メニューバーからのディスプレイ切替失敗: \(error.localizedDescription)\n", stderr)
+        }
+    }
+}
+
+menuBarController.onRefreshDisplays = { [weak capturer] in
+    Task {
+        _ = try? await capturer?.refreshDisplayCatalog(reason: "refresh")
     }
 }
 

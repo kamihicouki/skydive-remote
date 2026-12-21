@@ -1,10 +1,11 @@
 import Foundation
 import AppKit
 import CoreImage
+import SkydiveAnnotationCore
 
 /// Native macOS Setup & Android QR onboarding window using AppKit + CoreImage (`CIQRCodeGenerator`).
-/// Displays live macOS permission checks, dynamic mic status, and a scannable QR code that installs
-/// the Android APK and auto-pairs via `skydive://pair`.
+/// Displays live macOS permission checks, active capture display switcher, dynamic mic status,
+/// and a scannable QR code that installs the Android APK and auto-pairs via `skydive://pair`.
 final class SetupWindowController: NSObject {
     struct ViewModel {
         let setupURL: String?
@@ -14,20 +15,48 @@ final class SetupWindowController: NSObject {
         let virtualMicName: String
         let autoMicSwitchEnabled: Bool
         let clientCount: Int
+        let availableDisplays: [DisplayDescriptor]
+        let activeDisplayId: UInt32?
+
+        init(
+            setupURL: String?,
+            hasLocalApk: Bool,
+            screenCaptureGranted: Bool,
+            accessibilityGranted: Bool,
+            virtualMicName: String,
+            autoMicSwitchEnabled: Bool,
+            clientCount: Int,
+            availableDisplays: [DisplayDescriptor] = [],
+            activeDisplayId: UInt32? = nil
+        ) {
+            self.setupURL = setupURL
+            self.hasLocalApk = hasLocalApk
+            self.screenCaptureGranted = screenCaptureGranted
+            self.accessibilityGranted = accessibilityGranted
+            self.virtualMicName = virtualMicName
+            self.autoMicSwitchEnabled = autoMicSwitchEnabled
+            self.clientCount = clientCount
+            self.availableDisplays = availableDisplays
+            self.activeDisplayId = activeDisplayId
+        }
     }
 
     var onRefreshRequested: (() -> Void)?
+    var onSelectDisplay: ((UInt32) -> Void)?
 
     @MainActor private var window: NSWindow?
     @MainActor private var qrImageView: NSImageView?
     @MainActor private var urlLabel: NSTextField?
     @MainActor private var apkStatusLabel: NSTextField?
+    @MainActor private var displayPopup: NSPopUpButton?
+    @MainActor private var displayHintLabel: NSTextField?
     @MainActor private var screenStatusLabel: NSTextField?
     @MainActor private var axStatusLabel: NSTextField?
     @MainActor private var micStatusLabel: NSTextField?
     @MainActor private var connectionStatusLabel: NSTextField?
     @MainActor private var copyURLButton: NSButton?
     @MainActor private var currentURL: String?
+    @MainActor private var copyResetWorkItem: DispatchWorkItem?
 
     func show(with model: ViewModel) {
         DispatchQueue.main.async { [weak self] in
@@ -54,6 +83,7 @@ final class SetupWindowController: NSObject {
     func close() {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
+                self?.copyResetWorkItem?.cancel()
                 self?.window?.orderOut(nil)
             }
         }
@@ -64,7 +94,7 @@ final class SetupWindowController: NSObject {
         if window != nil { return }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 590),
+            contentRect: NSRect(x: 0, y: 0, width: 472, height: 660),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -72,14 +102,14 @@ final class SetupWindowController: NSObject {
         win.title = "Skydive Remote セットアップ"
         win.isReleasedWhenClosed = false
 
-        let contentView = NSView(frame: win.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 460, height: 590))
+        let contentView = NSView(frame: win.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 472, height: 660))
         contentView.autoresizingMask = [.width, .height]
 
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 24, bottom: 18, right: 24)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
 
@@ -90,7 +120,7 @@ final class SetupWindowController: NSObject {
             stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         ])
 
-        let title = makeLabel("Android クイックセットアップ", size: 18, weight: .bold)
+        let title = makeLabel("Android クイックセットアップ", size: 17, weight: .bold)
         let subtitle = makeLabel(
             "Android カメラで QR を読み取ると、APK ダウンロードと自動ペアリングを1画面で完了できます。",
             size: 12,
@@ -99,7 +129,7 @@ final class SetupWindowController: NSObject {
         )
         subtitle.alignment = .center
         subtitle.maximumNumberOfLines = 2
-        subtitle.preferredMaxLayoutWidth = 400
+        subtitle.preferredMaxLayoutWidth = 416
 
         let qrView = NSImageView()
         qrView.imageScaling = .scaleProportionallyUpOrDown
@@ -108,8 +138,8 @@ final class SetupWindowController: NSObject {
         qrView.layer?.cornerRadius = 12
         qrView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            qrView.widthAnchor.constraint(equalToConstant: 210),
-            qrView.heightAnchor.constraint(equalToConstant: 210)
+            qrView.widthAnchor.constraint(equalToConstant: 196),
+            qrView.heightAnchor.constraint(equalToConstant: 196)
         ])
 
         let urlLbl = makeLabel("URL を生成中...", size: 11, weight: .medium, color: .secondaryLabelColor)
@@ -131,27 +161,59 @@ final class SetupWindowController: NSObject {
         actionRow.addArrangedSubview(copyBtn)
         actionRow.addArrangedSubview(refreshBtn)
 
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.widthAnchor.constraint(equalToConstant: 400).isActive = true
+        // Grouped Host Status & Capture Display Card (Gestalt Enclosure)
+        let statusCard = NSBox()
+        statusCard.boxType = .primary
+        statusCard.title = "Mac ホスト状態・キャプチャ画面"
+        statusCard.titlePosition = .atTop
+        statusCard.translatesAutoresizingMaskIntoConstraints = false
+        statusCard.widthAnchor.constraint(equalToConstant: 420).isActive = true
 
         let statusBox = NSStackView()
         statusBox.orientation = .vertical
         statusBox.alignment = .leading
-        statusBox.spacing = 8
+        statusBox.spacing = 9
+        statusBox.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
         statusBox.translatesAutoresizingMaskIntoConstraints = false
-        statusBox.widthAnchor.constraint(equalToConstant: 400).isActive = true
+
+        // Capture Display selector row
+        let displayRow = NSStackView()
+        displayRow.orientation = .horizontal
+        displayRow.alignment = .centerY
+        displayRow.spacing = 8
+        displayRow.translatesAutoresizingMaskIntoConstraints = false
+        displayRow.widthAnchor.constraint(equalToConstant: 392).isActive = true
+
+        let displayTitle = makeLabel("送信画面:", size: 12, weight: .semibold)
+        displayTitle.setContentHuggingPriority(.required, for: .horizontal)
+
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.target = self
+        popup.action = #selector(handleDisplaySelectionChanged(_:))
+        popup.controlSize = .regular
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        displayRow.addArrangedSubview(displayTitle)
+        displayRow.addArrangedSubview(popup)
+
+        let dispHint = makeLabel("", size: 11, weight: .medium, color: .systemOrange)
+        dispHint.maximumNumberOfLines = 2
+        dispHint.preferredMaxLayoutWidth = 392
+        dispHint.isHidden = true
 
         let screenLbl = makeLabel("画面収録: 確認中...", size: 12, weight: .medium)
         let axLbl = makeLabel("アクセシビリティ: 確認中...", size: 12, weight: .medium)
         let micLbl = makeLabel("仮想マイク: 確認中...", size: 12, weight: .medium)
         let connLbl = makeLabel("Android 接続: 待機中", size: 12, weight: .medium)
 
+        statusBox.addArrangedSubview(displayRow)
+        statusBox.addArrangedSubview(dispHint)
         statusBox.addArrangedSubview(makeStatusRow(label: screenLbl, buttonTitle: "設定を開く", action: #selector(openScreenRecordingSettings)))
         statusBox.addArrangedSubview(makeStatusRow(label: axLbl, buttonTitle: "設定を開く", action: #selector(openAccessibilitySettings)))
         statusBox.addArrangedSubview(micLbl)
         statusBox.addArrangedSubview(connLbl)
+
+        statusCard.contentView = statusBox
 
         stack.addArrangedSubview(title)
         stack.addArrangedSubview(subtitle)
@@ -159,8 +221,7 @@ final class SetupWindowController: NSObject {
         stack.addArrangedSubview(urlLbl)
         stack.addArrangedSubview(apkLbl)
         stack.addArrangedSubview(actionRow)
-        stack.addArrangedSubview(divider)
-        stack.addArrangedSubview(statusBox)
+        stack.addArrangedSubview(statusCard)
 
         win.contentView = contentView
 
@@ -168,6 +229,8 @@ final class SetupWindowController: NSObject {
         self.qrImageView = qrView
         self.urlLabel = urlLbl
         self.apkStatusLabel = apkLbl
+        self.displayPopup = popup
+        self.displayHintLabel = dispHint
         self.screenStatusLabel = screenLbl
         self.axStatusLabel = axLbl
         self.micStatusLabel = micLbl
@@ -179,7 +242,7 @@ final class SetupWindowController: NSObject {
     private func applyOnMain(_ model: ViewModel) {
         currentURL = model.setupURL
         if let url = model.setupURL {
-            qrImageView?.image = Self.generateQRImage(from: url, size: 210)
+            qrImageView?.image = Self.generateQRImage(from: url, size: 196)
             urlLabel?.stringValue = url
             copyURLButton?.isEnabled = true
         } else {
@@ -192,16 +255,64 @@ final class SetupWindowController: NSObject {
             ? "APK 配信元: Mac 内ローカル APK（高速インストール可）"
             : "APK 配信元: GitHub Releases 最新版へリダイレクト"
 
-        screenStatusLabel?.stringValue = "画面収録: " + (model.screenCaptureGranted ? "許可済" : "未許可（システム設定で許可してください）")
-        axStatusLabel?.stringValue = "アクセシビリティ: " + (model.accessibilityGranted ? "許可済" : "未許可（システム設定で許可してください）")
+        // Populate Capture Display selector
+        if let popup = displayPopup {
+            popup.removeAllItems()
+            if model.availableDisplays.isEmpty {
+                popup.addItem(withTitle: "ディスプレイを検出中...")
+                popup.isEnabled = false
+                displayHintLabel?.isHidden = true
+            } else {
+                popup.isEnabled = true
+                var selectedIdx = 0
+                for (idx, display) in model.availableDisplays.enumerated() {
+                    let kindTag: String
+                    switch display.kind {
+                    case .builtin: kindTag = "[内蔵]"
+                    case .physical: kindTag = "[物理]"
+                    case .virtual: kindTag = "[仮想]"
+                    case .unknown: kindTag = ""
+                    }
+                    let mainTag = display.isMain ? " ★" : ""
+                    let itemTitle = "\(kindTag) \(display.name)\(mainTag) (\(display.width)x\(display.height))"
+                        .trimmingCharacters(in: .whitespaces)
+                    popup.addItem(withTitle: itemTitle)
+                    popup.lastItem?.representedObject = NSNumber(value: display.id)
+                    if model.activeDisplayId == display.id {
+                        selectedIdx = idx
+                    }
+                }
+                popup.selectItem(at: selectedIdx)
+
+                let activeDisplay = model.availableDisplays.first(where: { $0.id == model.activeDisplayId })
+                let hasPhysical = model.availableDisplays.contains(where: { !$0.isVirtual })
+                if let active = activeDisplay, active.isVirtual && hasPhysical {
+                    displayHintLabel?.stringValue = "注意: 現在は仮想ディスプレイ（\(active.name)）を送信中です。上の選択から物理画面へ切り替えられます。"
+                    displayHintLabel?.isHidden = false
+                } else {
+                    displayHintLabel?.isHidden = true
+                }
+            }
+        }
+
+        screenStatusLabel?.stringValue = "画面収録: " + (model.screenCaptureGranted ? "● 許可済" : "▲ 未許可（システム設定で許可）")
+        screenStatusLabel?.textColor = model.screenCaptureGranted ? .systemGreen : .systemOrange
+
+        axStatusLabel?.stringValue = "アクセシビリティ: " + (model.accessibilityGranted ? "● 許可済" : "▲ 未許可（システム設定で許可）")
+        axStatusLabel?.textColor = model.accessibilityGranted ? .systemGreen : .systemOrange
 
         let micMode = model.autoMicSwitchEnabled ? "PTT 時のみ自動切替 ON" : "手動切替モード"
         let micName = model.virtualMicName.isEmpty ? "未検出" : model.virtualMicName
         micStatusLabel?.stringValue = "仮想マイク: \(micName)（\(micMode)）"
+        micStatusLabel?.textColor = model.virtualMicName.isEmpty ? .systemOrange : .labelColor
 
-        connectionStatusLabel?.stringValue = model.clientCount > 0
-            ? "Android 接続: \(model.clientCount) 台接続中"
-            : "Android 接続: 待機中（QR スキャンまたは自動発見で接続）"
+        if model.clientCount > 0 {
+            connectionStatusLabel?.stringValue = "Android 接続: ● \(model.clientCount) 台接続中"
+            connectionStatusLabel?.textColor = .systemGreen
+        } else {
+            connectionStatusLabel?.stringValue = "Android 接続: 待機中（QR スキャンまたは自動発見で接続）"
+            connectionStatusLabel?.textColor = .secondaryLabelColor
+        }
     }
 
     @MainActor
@@ -224,7 +335,7 @@ final class SetupWindowController: NSObject {
         row.alignment = .centerY
         row.distribution = .fill
         row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: 400).isActive = true
+        row.widthAnchor.constraint(equalToConstant: 392).isActive = true
 
         let btn = NSButton(title: buttonTitle, target: self, action: action)
         btn.bezelStyle = .rounded
@@ -237,11 +348,27 @@ final class SetupWindowController: NSObject {
     }
 
     @MainActor
+    @objc private func handleDisplaySelectionChanged(_ sender: NSPopUpButton) {
+        guard let num = sender.selectedItem?.representedObject as? NSNumber else { return }
+        onSelectDisplay?(num.uint32Value)
+    }
+
+    @MainActor
     @objc private func handleCopyURL() {
         guard let url = currentURL else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url, forType: .string)
+
+        copyResetWorkItem?.cancel()
+        copyURLButton?.title = "コピーしました"
+        let reset = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.copyURLButton?.title = "セットアップ URL をコピー"
+            }
+        }
+        copyResetWorkItem = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: reset)
     }
 
     @MainActor

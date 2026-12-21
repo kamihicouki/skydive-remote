@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 @preconcurrency import ScreenCaptureKit
 import CoreMedia
 import CoreVideo
@@ -82,18 +83,23 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
     var onH264Frame: ((_ annexBData: Data, _ isKeyframe: Bool, _ cursorX: UInt16, _ cursorY: UInt16) -> Void)?
     var onAudioChunk: ((_ pcm24kMonoInt16LE: Data) -> Void)?
     var onDisplayRecovered: ((SCDisplay) -> Void)?
+    var onDisplayCatalogChanged: ((DisplayCatalogSnapshot) -> Void)?
 
     /// Queries active client codec demands so we avoid running JPEG or H.264 encoders when no client needs them.
     var activeCodecNeeds: () -> (hasClients: Bool, needsJpeg: Bool, needsH264: Bool) = { (true, true, false) }
 
     private var stream: SCStream?
     private(set) var activeDisplay: SCDisplay?
+    private(set) var latestCatalogSnapshot: DisplayCatalogSnapshot?
     private var basePreset: StreamPreset = .auto
     private var currentPreset: StreamPreset = .auto
     private var isZoomDetailBoosted: Bool = false
-    private var requestedDisplayIndex: Int = 0
+    private var selectionRequest: DisplaySelectionRequest = .automatic
+    private var catalogRevision: UInt64 = 0
     private var isManuallyStopped: Bool = false
     private var recoveryTask: Task<Void, Never>?
+    private var screenParamsObserver: NSObjectProtocol?
+    private var topologyDebounceTask: Task<Void, Never>?
 
     private let videoQueue = DispatchQueue(label: "jp.solutus.skydive.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "jp.solutus.skydive.audio", qos: .userInteractive)
@@ -121,23 +127,174 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    /// Builds wire-safe display descriptors by combining ScreenCaptureKit displays with NSScreen/CoreGraphics metadata.
+    static func buildDisplayDescriptors(from scDisplays: [SCDisplay]) -> [DisplayDescriptor] {
+        let mainDisplayId = CGMainDisplayID()
+        let screenNamesById: [CGDirectDisplayID: String] = {
+            let key = NSDeviceDescriptionKey("NSScreenNumber")
+            var map: [CGDirectDisplayID: String] = [:]
+            for screen in NSScreen.screens {
+                if let num = screen.deviceDescription[key] as? NSNumber {
+                    map[CGDirectDisplayID(num.uint32Value)] = screen.localizedName
+                }
+            }
+            return map
+        }()
+
+        let descriptors = scDisplays.enumerated().map { idx, scDisplay -> DisplayDescriptor in
+            let id = scDisplay.displayID
+            let isMain = (id == mainDisplayId)
+            let isBuiltin = (CGDisplayIsBuiltin(id) != 0)
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            let rawName = screenNamesById[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackName = isBuiltin ? "Built-in Display" : "Display #\(idx)"
+            let displayName = rawName.isEmpty ? fallbackName : rawName
+            let (kind, isVirtual) = DisplaySelectionPolicy.classifyKind(
+                name: displayName,
+                isBuiltin: isBuiltin,
+                vendorNumber: vendor == 0 ? nil : vendor,
+                modelNumber: model == 0 ? nil : model
+            )
+            return DisplayDescriptor(
+                id: id,
+                index: idx,
+                name: displayName,
+                width: scDisplay.width,
+                height: scDisplay.height,
+                isMain: isMain,
+                isBuiltin: isBuiltin,
+                isVirtual: isVirtual,
+                kind: kind
+            )
+        }
+        return DisplaySelectionPolicy.sortForPresentation(descriptors)
+    }
+
+    static func listAvailableDisplays() async throws -> [DisplayDescriptor] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return buildDisplayDescriptors(from: content.displays)
+    }
+
     @discardableResult
-    func start(displayIndex: Int = 0, preset: StreamPreset = .auto) async throws -> SCDisplay {
+    func start(displayIndex: Int? = nil, preset: StreamPreset = .auto) async throws -> SCDisplay {
         isManuallyStopped = false
         recoveryTask?.cancel()
         recoveryTask = nil
-        requestedDisplayIndex = displayIndex
+        selectionRequest = displayIndex.map { .byIndex($0) } ?? .automatic
         basePreset = preset
         currentPreset = resolveEffectivePreset(base: preset, zoomBoost: isZoomDetailBoosted)
         adaptiveController.reset()
         frameChangeDetector.reset()
         h264Encoder.updateBitrate(currentPreset.h264BitrateBps)
         requestKeyframe()
+        installScreenParametersObserverIfNeeded()
 
-        return try await startCaptureInternal(displayIndex: displayIndex, preset: currentPreset)
+        return try await startCaptureInternal(
+            request: selectionRequest,
+            preset: currentPreset,
+            catalogReason: "initial"
+        )
     }
 
-    private func startCaptureInternal(displayIndex: Int, preset: StreamPreset) async throws -> SCDisplay {
+    /// Switches capture to a specific display (by CGDirectDisplayID or fallback raw index) at runtime.
+    @discardableResult
+    func selectDisplay(displayId: UInt32?, index: Int? = nil) async throws -> SCDisplay {
+        let newRequest: DisplaySelectionRequest
+        if let displayId = displayId, displayId != 0 {
+            newRequest = .byDisplayId(displayId)
+        } else if let index = index {
+            newRequest = .byIndex(index)
+        } else {
+            newRequest = .automatic
+        }
+
+        selectionRequest = newRequest
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        frameChangeDetector.reset()
+        h264Encoder.invalidate()
+        h264Encoder.updateBitrate(currentPreset.h264BitrateBps)
+        requestKeyframe()
+
+        let display = try await startCaptureInternal(
+            request: newRequest,
+            preset: currentPreset,
+            catalogReason: "user_select"
+        )
+        onDisplayRecovered?(display)
+        return display
+    }
+
+    /// Refreshes the display catalog without interrupting capture unless the active display vanished.
+    @discardableResult
+    func refreshDisplayCatalog(reason: String = "refresh") async throws -> DisplayCatalogSnapshot {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let descriptors = Self.buildDisplayDescriptors(from: content.displays)
+        let currentActiveId = activeDisplay?.displayID
+
+        if !descriptors.isEmpty,
+           let currentId = currentActiveId,
+           !descriptors.contains(where: { $0.id == currentId }) {
+            print("[Capture] キャプチャ中のディスプレイ (ID=\(currentId)) が消失したため、利用可能な画面へ自動フォールバックします。")
+            let recovered = try await startCaptureInternal(
+                request: selectionRequest,
+                preset: currentPreset,
+                catalogReason: "topology_change"
+            )
+            onDisplayRecovered?(recovered)
+            if let snapshot = latestCatalogSnapshot {
+                return snapshot
+            }
+        }
+
+        return publishCatalogSnapshot(
+            displays: descriptors,
+            activeDisplayId: activeDisplay?.displayID,
+            reason: reason
+        )
+    }
+
+    private func installScreenParametersObserverIfNeeded() {
+        guard screenParamsObserver == nil else { return }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, !self.isManuallyStopped else { return }
+            self.topologyDebounceTask?.cancel()
+            self.topologyDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
+                _ = try? await self.refreshDisplayCatalog(reason: "topology_change")
+            }
+        }
+    }
+
+    @discardableResult
+    private func publishCatalogSnapshot(
+        displays: [DisplayDescriptor],
+        activeDisplayId: UInt32?,
+        reason: String
+    ) -> DisplayCatalogSnapshot {
+        catalogRevision &+= 1
+        let snapshot = DisplayCatalogSnapshot(
+            displays: displays,
+            activeDisplayId: activeDisplayId,
+            revision: catalogRevision,
+            reason: reason
+        )
+        latestCatalogSnapshot = snapshot
+        onDisplayCatalogChanged?(snapshot)
+        return snapshot
+    }
+
+    private func startCaptureInternal(
+        request: DisplaySelectionRequest,
+        preset: StreamPreset,
+        catalogReason: String
+    ) async throws -> SCDisplay {
         if let existing = stream {
             try? await existing.stopCapture()
             stream = nil
@@ -145,13 +302,22 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else {
+            _ = publishCatalogSnapshot(displays: [], activeDisplayId: nil, reason: catalogReason)
             throw NSError(domain: "ScreenAndAudioCapturer", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "キャプチャ可能なディスプレイが見つかりません。「画面収録とシステムオーディオ録音」の権限を確認してください。"
             ])
         }
 
-        let safeIndex = min(max(displayIndex, 0), content.displays.count - 1)
-        let display = content.displays[safeIndex]
+        let descriptors = Self.buildDisplayDescriptors(from: content.displays)
+        let resolvedDescriptor = DisplaySelectionPolicy.resolveTarget(
+            displays: descriptors,
+            request: request,
+            previousActiveId: activeDisplay?.displayID
+        )
+        let display = resolvedDescriptor.flatMap { target in
+            content.displays.first(where: { $0.displayID == target.id })
+        } ?? content.displays[0]
+
         self.activeDisplay = display
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
@@ -163,7 +329,15 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
         try await scStream.startCapture()
         self.stream = scStream
 
-        print("[Capture] ディスプレイ #\(safeIndex) (\(display.width)x\(display.height)) → 配信解像度 \(config.width)x\(config.height) @ \(preset.fps)fps (\(preset.name))")
+        let matched = descriptors.first(where: { $0.id == display.displayID })
+        let label = matched.map { "\($0.name) [\($0.kind.rawValue), id=\($0.id), idx=\($0.index)]" } ?? "id=\(display.displayID)"
+        print("[Capture] ディスプレイ \(label) (\(display.width)x\(display.height)) → 配信解像度 \(config.width)x\(config.height) @ \(preset.fps)fps (\(preset.name))")
+
+        _ = publishCatalogSnapshot(
+            displays: descriptors,
+            activeDisplayId: display.displayID,
+            reason: catalogReason
+        )
         return display
     }
 
@@ -241,6 +415,12 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
         isManuallyStopped = true
         recoveryTask?.cancel()
         recoveryTask = nil
+        topologyDebounceTask?.cancel()
+        topologyDebounceTask = nil
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParamsObserver = nil
+        }
         h264Encoder.invalidate()
         if let stream = stream {
             try? await stream.stopCapture()
@@ -284,7 +464,6 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
     private func scheduleStreamRecovery() {
         guard !isManuallyStopped else { return }
         recoveryTask?.cancel()
-        let targetIndex = requestedDisplayIndex
         let targetPreset = currentPreset
 
         recoveryTask = Task { [weak self] in
@@ -300,8 +479,9 @@ final class ScreenAndAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, 
                 do {
                     print("[Capture] ストリーム自動復旧を試行中 (#\(attempt))...")
                     let recoveredDisplay = try await self.startCaptureInternal(
-                        displayIndex: targetIndex,
-                        preset: self.currentPreset.name.isEmpty ? targetPreset : self.currentPreset
+                        request: self.selectionRequest,
+                        preset: self.currentPreset.name.isEmpty ? targetPreset : self.currentPreset,
+                        catalogReason: "recovery"
                     )
                     self.requestKeyframe()
                     print("[Capture] ストリーム自動復旧に成功しました。")
