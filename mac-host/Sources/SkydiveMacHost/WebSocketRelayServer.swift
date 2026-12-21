@@ -51,6 +51,8 @@ final class WebSocketRelayServer {
     var onClientRttReported: ((Int) -> Void)?
     var onBackpressureDrop: (() -> Void)?
     var onClientCountChanged: ((Int) -> Void)?
+    var onDisplayListRequested: (() -> Void)?
+    var onDisplaySelectRequested: ((_ displayId: UInt32?, _ index: Int?) -> Void)?
 
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "jp.solutus.skydive.ws", qos: .userInteractive)
@@ -60,6 +62,7 @@ final class WebSocketRelayServer {
     private let annotationDetectionEnabled: Bool
     private var latestActiveAnnotationPayload: [String: Any]?
     private var latestActiveTargetPayload: [String: Any]?
+    private var latestDisplayCatalogPayload: [String: Any]?
 
     private let audioCodecLock = NSLock()
     private let systemAdpcmEncoder = ImaAdpcmCodec.Encoder()
@@ -277,6 +280,26 @@ final class WebSocketRelayServer {
         }
     }
 
+    func broadcastDisplayCatalog(payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        clientsLock.lock()
+        latestDisplayCatalogPayload = payload
+        let activeSessions = clients.values.filter(\.isAuthenticated)
+        clientsLock.unlock()
+        guard !activeSessions.isEmpty else { return }
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
+        for session in activeSessions {
+            session.connection.send(
+                content: data,
+                contentContext: context,
+                isComplete: true,
+                completion: .idempotent
+            )
+        }
+    }
+
     func broadcastActiveTarget(payload: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         clientsLock.lock()
@@ -385,7 +408,8 @@ final class WebSocketRelayServer {
             "dynamic_mic_v1",
             "voice_targets_v1",
             "skydive_mic_ctrl_v1",
-            "zoom_detail_v1"
+            "zoom_detail_v1",
+            "display_select_v1"
         ]
         if annotationDetectionEnabled {
             capabilities.insert("annotation_v1", at: 0)
@@ -402,6 +426,7 @@ final class WebSocketRelayServer {
         if session.isAuthenticated {
             sendLatestActiveAnnotationIfPresent(to: session)
             sendLatestActiveTargetIfPresent(to: session)
+            sendLatestDisplayCatalogIfPresent(to: session)
         }
     }
 
@@ -420,6 +445,15 @@ final class WebSocketRelayServer {
         clientsLock.unlock()
         if let activeTarget = activeTarget {
             sendJSON(activeTarget, to: session)
+        }
+    }
+
+    private func sendLatestDisplayCatalogIfPresent(to session: ClientSession) {
+        clientsLock.lock()
+        let catalog = latestDisplayCatalogPayload
+        clientsLock.unlock()
+        if let catalog = catalog {
+            sendJSON(catalog, to: session)
         }
     }
 
@@ -541,6 +575,7 @@ final class WebSocketRelayServer {
                         onKeyframeRequested?()
                         sendLatestActiveAnnotationIfPresent(to: session)
                         sendLatestActiveTargetIfPresent(to: session)
+                        sendLatestDisplayCatalogIfPresent(to: session)
                         notifyAuthenticatedClientCount()
                         print("[Server] クライアント認証成功: \(session.connection.endpoint)")
                     }
@@ -561,6 +596,7 @@ final class WebSocketRelayServer {
                 onKeyframeRequested?()
                 sendLatestActiveAnnotationIfPresent(to: session)
                 sendLatestActiveTargetIfPresent(to: session)
+                sendLatestDisplayCatalogIfPresent(to: session)
                 notifyAuthenticatedClientCount()
             } else {
                 rejectUnauthenticated(session, message: "認証トークンが必要です")
@@ -588,6 +624,14 @@ final class WebSocketRelayServer {
 
         case "request_keyframe":
             onKeyframeRequested?()
+
+        case "list_displays":
+            onDisplayListRequested?()
+
+        case "select_display":
+            let rawDisplayId = (json["displayId"] as? NSNumber)?.uint32Value
+            let rawIndex = (json["index"] as? NSNumber)?.intValue
+            onDisplaySelectRequested?(rawDisplayId, rawIndex)
 
         case "ptt_start":
             let target = VoiceTargetMode.from(wireValue: json["target"] as? String)

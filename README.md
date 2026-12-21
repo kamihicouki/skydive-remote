@@ -35,9 +35,11 @@ MacBook 上で動作している **OpenAI Skydive (`com.openai.sky.dive`)**・**
   - `0x07`（Mac → Android）: `[0x07][predictor_s16le][stepIdx_u8][oddFlag_u8][ima_adpcm_nibbles...]`（4:1 圧縮システム音声）
   - `0x08`（Android → Mac）: `[0x08][predictor_s16le][stepIdx_u8][oddFlag_u8][ima_adpcm_nibbles...]`（4:1 圧縮 PTT 音声）
 - **テキストフレーム（JSON）**
-  - `hello`: `capabilities` (`annotation_v1`, `auth_v1`, `remote_input_v1`, `cursor_only_v1`, `adaptive_v1`, `adpcm_audio_v1`, `h264_v1`, `dynamic_mic_v1`, `voice_targets_v1`, `skydive_mic_ctrl_v1`, `zoom_detail_v1`)
+  - `hello`: `capabilities` (`annotation_v1`, `auth_v1`, `remote_input_v1`, `cursor_only_v1`, `adaptive_v1`, `adpcm_audio_v1`, `h264_v1`, `dynamic_mic_v1`, `voice_targets_v1`, `skydive_mic_ctrl_v1`, `zoom_detail_v1`, `display_select_v1`)
   - `active_target`: `resolved`, `route`, `appName`, `skydiveVisible`, `skydiveOverlayState` (`hidden`|`passive_pill`|`active_composer`), `skydiveMicState` (`muted`|`unmuted`|`unknown`)
   - `ptt_start`: `{"type":"ptt_start","target":"skydive"|"auto","autoSubmit":true,"autoMute":true}`
   - `voice_text`: `{"type":"voice_text","target":"skydive"|"antigravity"|"gemini"|"auto","text":"...","submit":true}`
   - `stream_config`: `{"type":"stream_config","cursorOnly":true,"adpcmAudio":true,"videoCodec":"jpeg"|"h264","preset":"auto"|"lan"|"mobile","zoomDetail":false}`
+  - `displays`: `{"type":"displays","activeDisplayId":1,"revision":1,"reason":"initial","displays":[{"id":1,"index":0,"name":"Built-in Retina Display","width":3024,"height":1964,"isMain":true,"isBuiltin":true,"isVirtual":false,"kind":"builtin"}]}`
+  - `select_display` / `list_displays`: `{"type":"select_display","displayId":1}` / `{"type":"list_displays"}`（Mac 側は `--display` 未指定時に物理/メイン画面を自動優先し、メニューバー・Android 両方から動的切替可能）
   - `input` / `annotation` / `shortcut` (`toggle_skydive`, `toggle_voice`, `emergency_stop`) / `ping` ↔ `pong`

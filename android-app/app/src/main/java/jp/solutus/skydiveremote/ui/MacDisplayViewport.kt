@@ -73,6 +73,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun MacDisplayViewport(
     frame: DisplayFrame?,
+    activeDisplayId: Long? = null,
     followMode: FollowMode,
     annotationState: AnnotationState,
     nowMs: Long,
@@ -88,6 +89,13 @@ internal fun MacDisplayViewport(
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var manualScale by remember { mutableFloatStateOf(1f) }
     var manualOffset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(activeDisplayId) {
+        if (activeDisplayId != null) {
+            manualScale = 1f
+            manualOffset = Offset.Zero
+        }
+    }
 
     val containerW = containerSize.width.toFloat().coerceAtLeast(1f)
     val containerH = containerSize.height.toFloat().coerceAtLeast(1f)

@@ -88,6 +88,7 @@ class SkydiveRelayClient(
     var onConnected: (() -> Unit)? = null
     var onDisconnected: ((DisconnectReason) -> Unit)? = null
     var onH264HardwareFallback: (() -> Unit)? = null
+    var onDisplayCatalogReceived: ((RemoteDisplayCatalog) -> Unit)? = null
 
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val okHttpClient = OkHttpClient.Builder()
@@ -158,6 +159,15 @@ class SkydiveRelayClient(
 
     private val _hostSupportsZoomDetail = MutableStateFlow(false)
     val hostSupportsZoomDetail: StateFlow<Boolean> = _hostSupportsZoomDetail.asStateFlow()
+
+    private val _hostSupportsDisplaySelect = MutableStateFlow(false)
+    val hostSupportsDisplaySelect: StateFlow<Boolean> = _hostSupportsDisplaySelect.asStateFlow()
+
+    private val _remoteDisplays = MutableStateFlow<List<RemoteDisplayInfo>>(emptyList())
+    val remoteDisplays: StateFlow<List<RemoteDisplayInfo>> = _remoteDisplays.asStateFlow()
+
+    private val _activeDisplayId = MutableStateFlow<Long?>(null)
+    val activeDisplayId: StateFlow<Long?> = _activeDisplayId.asStateFlow()
 
     private val _macActiveTarget = MutableStateFlow(MacActiveTarget.Unknown)
     val macActiveTarget: StateFlow<MacActiveTarget> = _macActiveTarget.asStateFlow()
@@ -294,6 +304,9 @@ class SkydiveRelayClient(
                 _hostSupportsVoiceTargets.value = false
                 _hostSupportsSkydiveMicCtrl.value = false
                 _hostSupportsZoomDetail.value = false
+                _hostSupportsDisplaySelect.value = false
+                _remoteDisplays.value = emptyList()
+                _activeDisplayId.value = null
                 _macActiveTarget.value = MacActiveTarget.Unknown
                 fpsFrameCounter = 0
                 fpsWindowStartMs = System.currentTimeMillis()
@@ -396,6 +409,7 @@ class SkydiveRelayClient(
                             var supportsVoiceTargets = false
                             var supportsSkydiveMicCtrl = false
                             var supportsZoomDetail = false
+                            var supportsDisplaySelect = false
                             if (caps != null) {
                                 for (i in 0 until caps.length()) {
                                     when (caps.optString(i)) {
@@ -406,6 +420,7 @@ class SkydiveRelayClient(
                                         "voice_targets_v1" -> supportsVoiceTargets = true
                                         "skydive_mic_ctrl_v1" -> supportsSkydiveMicCtrl = true
                                         "zoom_detail_v1" -> supportsZoomDetail = true
+                                        RemoteDisplayProtocol.CAPABILITY_DISPLAY_SELECT_V1 -> supportsDisplaySelect = true
                                     }
                                 }
                             }
@@ -416,6 +431,7 @@ class SkydiveRelayClient(
                             _hostSupportsVoiceTargets.value = supportsVoiceTargets
                             _hostSupportsSkydiveMicCtrl.value = supportsSkydiveMicCtrl
                             _hostSupportsZoomDetail.value = supportsZoomDetail
+                            _hostSupportsDisplaySelect.value = supportsDisplaySelect
 
                             val authRequired = json.optBoolean("authRequired", false)
                             if (authRequired) {
@@ -441,6 +457,20 @@ class SkydiveRelayClient(
                         "auth_error" -> {
                             val msg = json.optString("message", "認証トークンが一致しません")
                             handleAuthFailure(ws, msg)
+                        }
+
+                        "displays" -> {
+                            val catalog = RemoteDisplayProtocol.parseDisplaysMessage(json)
+                            if (catalog != null) {
+                                val previousActive = _activeDisplayId.value
+                                _remoteDisplays.value = catalog.displays
+                                _activeDisplayId.value = catalog.activeDisplayId
+                                if (previousActive != null && catalog.activeDisplayId != null && previousActive != catalog.activeDisplayId) {
+                                    h264Decoder.reset()
+                                    requestRemoteKeyframe()
+                                }
+                                onDisplayCatalogReceived?.invoke(catalog)
+                            }
                         }
 
                         "active_target" -> {
@@ -571,6 +601,20 @@ class SkydiveRelayClient(
         webSocket?.send(payload.toString())
     }
 
+    fun sendSelectDisplay(displayId: Long) {
+        val ws = webSocket ?: return
+        if (_status.value != ConnectionStatus.CONNECTED || !_hostSupportsDisplaySelect.value) return
+        if (displayId <= 0L) return
+        h264Decoder.reset()
+        ws.send(RemoteDisplayProtocol.buildSelectDisplayMessage(displayId = displayId, token = authToken))
+    }
+
+    fun sendListDisplays() {
+        val ws = webSocket ?: return
+        if (_status.value != ConnectionStatus.CONNECTED || !_hostSupportsDisplaySelect.value) return
+        ws.send(RemoteDisplayProtocol.buildListDisplaysMessage(token = authToken))
+    }
+
     private fun handleAuthFailure(ws: WebSocket, message: String) {
         pingJob?.cancel()
         if (this.webSocket === ws) {
@@ -601,6 +645,9 @@ class SkydiveRelayClient(
         _hostSupportsVoiceTargets.value = false
         _hostSupportsSkydiveMicCtrl.value = false
         _hostSupportsZoomDetail.value = false
+        _hostSupportsDisplaySelect.value = false
+        _remoteDisplays.value = emptyList()
+        _activeDisplayId.value = null
         _macActiveTarget.value = MacActiveTarget.Unknown
         _fps.value = 0
         _rttMs.value = null
