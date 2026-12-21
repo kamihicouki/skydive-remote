@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Skydive Remote"
 BUNDLE_ID="${SKYDIVE_BUNDLE_ID:-jp.solutus.skydiveremote.machost}"
-VERSION="${SKYDIVE_VERSION:-1.2.0}"
+VERSION="${SKYDIVE_VERSION:-1.2.1}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 APK_PATH="${APK_PATH:-}"
 SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:-}"
@@ -113,8 +113,10 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   codesign --deep --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   echo "      Signed with Developer ID: $SIGN_IDENTITY"
-elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq ""${LOCAL_CERT_NAME}""; then
-  codesign --deep --force --sign "$LOCAL_CERT_NAME"     --requirements "=designated => identifier "${BUNDLE_ID}" and certificate leaf[subject.CN] = "${LOCAL_CERT_NAME}""     "$APP_DIR"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${LOCAL_CERT_NAME}\""; then
+  codesign --deep --force --sign "$LOCAL_CERT_NAME" \
+    --requirements "=designated => identifier \"${BUNDLE_ID}\" and certificate leaf[subject.CN] = \"${LOCAL_CERT_NAME}\"" \
+    "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   echo "      Signed with persistent local certificate: $LOCAL_CERT_NAME (preserves macOS TCC permissions across updates)"
 else
@@ -125,6 +127,11 @@ fi
 # Also emit standalone .app in dist/ for direct local launch
 rm -rf "$OUT_DIR/${APP_NAME}.app"
 cp -R "$APP_DIR" "$OUT_DIR/${APP_NAME}.app"
+
+if [[ "${SKIP_DMG:-0}" == "1" ]]; then
+  echo "[4/5] Skipped DMG packaging (SKIP_DMG=1). App bundle ready at: $OUT_DIR/${APP_NAME}.app"
+  exit 0
+fi
 
 echo "[4/5] Building DMG..."
 DMG_STAGE="$STAGE_DIR/dmg-root"

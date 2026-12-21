@@ -7,6 +7,10 @@ set -euo pipefail
 
 CERT_NAME="${SKYDIVE_LOCAL_SIGN_IDENTITY:-Skydive Remote Local Dev}"
 LOGIN_KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
+OPENSSL_BIN="/usr/bin/openssl"
+if [[ ! -x "$OPENSSL_BIN" ]]; then
+  OPENSSL_BIN="openssl"
+fi
 
 if security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"${CERT_NAME}\""; then
   echo "Certificate \"${CERT_NAME}\" already exists in login keychain."
@@ -32,13 +36,13 @@ extendedKeyUsage = critical,codeSigning
 EOF
 
 echo "[1/3] Generating self-signed code signing certificate: ${CERT_NAME}..."
-openssl req -x509 -newkey rsa:2048 -nodes \
+"$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes \
   -keyout "$TMP_DIR/key.pem" \
   -out "$TMP_DIR/cert.pem" \
   -days 3650 \
   -config "$TMP_DIR/cert.cfg" >/dev/null 2>&1
 
-openssl pkcs12 -export \
+"$OPENSSL_BIN" pkcs12 -export \
   -inkey "$TMP_DIR/key.pem" \
   -in "$TMP_DIR/cert.pem" \
   -out "$TMP_DIR/cert.p12" \
